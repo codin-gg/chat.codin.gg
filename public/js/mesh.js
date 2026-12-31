@@ -1760,7 +1760,8 @@ export class PeerMesh extends EventTarget {
           await saveRoomEnvelope(room, env)
         }
 
-        let ghUser = verifiedClaim?.ghUser || null
+        const isDirectAuthor = !env.pubkey || !peer.pubkey || env.pubkey === peer.pubkey
+        let ghUser = isDirectAuthor ? (verifiedClaim?.ghUser || null) : null
         if (!ghUser && verified && env.meta?.claim && peer.dtlsStatus !== 'mismatch') {
           const verifiedEnvClaim = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
           if (verifiedEnvClaim) ghUser = verifiedEnvClaim.ghUser
@@ -1770,12 +1771,14 @@ export class PeerMesh extends EventTarget {
           id: env.id,
           kind: env.kind,
           room: env.room,
-          from: peer.peerId,
+          from: env.from || peer.peerId,
           nick: env.nick || peer.nick,
           fingerprint: env.fingerprint || peer.fingerprint,
           ghUser,
           ts: env.ts || Date.now(),
           body: typeof env.body === 'string' ? env.body : '',
+          pubkey: env.pubkey || '',
+          meta: env.meta || null,
           verified
         })
         break

@@ -975,7 +975,7 @@ function switchRoom (rawRoom) {
 
   state.activeRoom = room
   state.unreadByRoom.set(room, 0)
-  els.composerInput.placeholder = `Message ${room} or run /claim <gh>, /dm, /notify, /nick, /join, /whois, /help`
+  els.composerInput.placeholder = `Message ${room} or run /gg <cmd>, /claim <gh>, /dm, /notify, /nick, /join, /whois, /help`
 
   if (window.location.hash !== room) {
     window.history.replaceState(null, '', room)
@@ -1322,10 +1322,33 @@ async function handleSlashCommand (raw) {
       break
     }
 
+    case '/gg': {
+      const botCmd = arg || 'help'
+      const botBody = `@gg-done ${botCmd}`
+      const { envelope, ghUser, delivered } = await state.mesh.sendRoomMessage(
+        state.activeRoom,
+        botBody,
+        'msg'
+      )
+      appendRoomEntry(state.activeRoom, {
+        id: envelope.id,
+        kind: 'msg',
+        ts: envelope.ts,
+        nick: envelope.nick,
+        fingerprint: envelope.fingerprint,
+        ghUser,
+        body: botBody,
+        verified: true,
+        isSelf: true,
+        delivered
+      })
+      break
+    }
+
     case '/help': {
       pushSystemNotice(
         state.activeRoom,
-        'Commands: /claim <github_username> · /unclaim · /dm <peer> <msg> · /notify · /nick <name> · /join <#room> · /part · /me <action> · /whois [peer] · /clear · Markdown ```code``` blocks and drag-and-drop P2P file transfers are supported.'
+        'Commands: /gg <cmd> (@gg-done bot) · /claim <github_username> · /unclaim · /dm <peer> <msg> · /notify · /nick <name> · /join <#room> · /part · /me <action> · /whois [peer] · /clear · Markdown ```code``` blocks and drag-and-drop P2P file transfers are supported.'
       )
       break
     }

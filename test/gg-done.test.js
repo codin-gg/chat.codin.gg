@@ -1,0 +1,698 @@
+import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+
+import { attachGgDoneBot, parseGgDoneCommand } from '../bin/gg-done.js'
+import {
+  DEFAULT_RING_BUFFER_MAX,
+  createEd25519Identity,
+  createPeerNode,
+  loadNodeIdentity
+} from '../lib/peer-node.js'
+import {
+  SSHSIG_NAMESPACE,
+  buildDelegationChallenge,
+  buildSshSigSigningPayload,
+  bytesToBase64
+} from '../public/js/sshsig.js'
+import { createSignalingServer } from '../server.js'
+
+const textEncoder = new TextEncoder()
+
+function encodeSshBytes (bytes) {
+  const buf = Buffer.allocUnsafe(4 + bytes.length)
+  buf.writeUInt32BE(bytes.length, 0)
+  Buffer.from(bytes).copy(buf, 4)
+  return buf
+}
+
+function encodeSshStr (str) {
+  return encodeSshBytes(textEncoder.encode(str))
+}
+
+async function generateEd25519SshFixture (ghUser, sessionPubkeyHex, expSec) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' })
+  const rawPub32 = new Uint8Array(spkiDer.subarray(spkiDer.length - 32))
+
+  const pubKeyBlob = Buffer.concat([
+    encodeSshStr('ssh-ed25519'),
+    encodeSshBytes(rawPub32)
+  ])
+  const authorizedKeyLine = `ssh-ed25519 ${bytesToBase64(new Uint8Array(pubKeyBlob))} ${ghUser}@test`
+
+  const challenge = buildDelegationChallenge(ghUser, sessionPubkeyHex, expSec)
+  const signingPayload = await buildSshSigSigningPayload(
+    challenge,
+    SSHSIG_NAMESPACE,
+    new Uint8Array(0),
+    'sha512'
+  )
+  const rawSig = crypto.sign(null, Buffer.from(signingPayload), privateKey)
+  const sigBlob = Buffer.concat([
+    encodeSshStr('ssh-ed25519'),
+    encodeSshBytes(rawSig)
+  ])
+
+  const versionBuf = Buffer.allocUnsafe(4)
+  versionBuf.writeUInt32BE(1, 0)
+
+  const binarySshSig = Buffer.concat([
+    Buffer.from('SSHSIG', 'utf8'),
+    versionBuf,
+    encodeSshBytes(pubKeyBlob),
+    encodeSshStr(SSHSIG_NAMESPACE),
+    encodeSshBytes(new Uint8Array(0)),
+    encodeSshStr('sha512'),
+    encodeSshBytes(sigBlob)
+  ])
+  const b64Lines = (bytesToBase64(new Uint8Array(binarySshSig)).match(/.{1,70}/g) || []).join('\n')
+  const sshsig = `-----BEGIN SSH SIGNATURE-----\n${b64Lines}\n-----END SSH SIGNATURE-----`
+
+  return {
+    ghUser,
+    challenge,
+    sshsig,
+    authorizedKeyLine
+  }
+}
+
+function createInMemoryRtcNetwork (options = {}) {
+  const canLink = options.canLink || (() => true)
+  const endpoints = new Map()
+
+  class MockRTCDataChannel extends EventTarget {
+    constructor (label, opts = {}) {
+      super()
+      this.label = label
+      this.id = opts.id ?? 0
+      this.ordered = opts.ordered ?? true
+      this.negotiated = Boolean(opts.negotiated)
+      this.binaryType = 'arraybuffer'
+      this.bufferedAmount = 0
+      this.bufferedAmountLowThreshold = 0
+      this.readyState = 'connecting'
+      this._peerChannel = null
+    }
+
+    send (data) {
+      if (this.readyState !== 'open') {
+        throw new Error('DataChannel is not open')
+      }
+      const target = this._peerChannel
+      if (!target || target.readyState !== 'open') return
+      queueMicrotask(() => {
+        if (target.readyState !== 'open') return
+        const ev = new Event('message')
+        ev.data = data
+        target.dispatchEvent(ev)
+      })
+    }
+
+    close () {
+      if (this.readyState === 'closed') return
+      this.readyState = 'closed'
+      const peer = this._peerChannel
+      this._peerChannel = null
+      this.dispatchEvent(new Event('close'))
+      if (peer && peer.readyState !== 'closed') {
+        peer.readyState = 'closed'
+        peer._peerChannel = null
+        queueMicrotask(() => peer.dispatchEvent(new Event('close')))
+      }
+    }
+  }
+
+  class MockRTCPeerConnection extends EventTarget {
+    constructor (_pcConfig = {}, context = {}) {
+      super()
+      this.localPeerId = context.localPeerId || `local_${crypto.randomBytes(4).toString('hex')}`
+      this.remotePeerId = context.remotePeerId || `remote_${crypto.randomBytes(4).toString('hex')}`
+      this.ufrag = crypto.randomBytes(6).toString('hex')
+      const fpBytes = crypto.randomBytes(32)
+      this.fingerprint = `sha-256 ${[...fpBytes].map((b) => b.toString(16).padStart(2, '0')).join(':')}`
+
+      this.signalingState = 'stable'
+      this.iceConnectionState = 'new'
+      this.connectionState = 'new'
+      this.localDescription = null
+      this.remoteDescription = null
+      this.currentLocalDescription = null
+      this.currentRemoteDescription = null
+
+      this.channels = new Map()
+      this._pairedPc = null
+      this._closed = false
+      this._negotiationScheduled = false
+
+      endpoints.set(this.ufrag, this)
+    }
+
+    createDataChannel (label, opts = {}) {
+      const id = opts.id ?? this.channels.size
+      const dc = new MockRTCDataChannel(label, { ...opts, id })
+      this.channels.set(id, dc)
+      this.#scheduleNegotiation()
+      return dc
+    }
+
+    #scheduleNegotiation () {
+      if (this._negotiationScheduled || this._closed) return
+      this._negotiationScheduled = true
+      queueMicrotask(() => {
+        this._negotiationScheduled = false
+        if (this._closed) return
+        if (this.signalingState === 'stable' && !this.currentRemoteDescription) {
+          this.dispatchEvent(new Event('negotiationneeded'))
+        }
+      })
+    }
+
+    #buildSdp () {
+      return [
+        'v=0',
+        `o=- ${this.ufrag} 2 IN IP4 127.0.0.1`,
+        's=-',
+        `a=ice-ufrag:${this.ufrag}`,
+        `a=fingerprint:${this.fingerprint}`,
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        ''
+      ].join('\r\n')
+    }
+
+    async setLocalDescription (desc) {
+      if (this._closed) throw new Error('PeerConnection closed')
+      const type = desc?.type || (
+        (this.signalingState === 'stable' || this.signalingState === 'have-local-offer')
+          ? 'offer'
+          : 'answer'
+      )
+      const sdp = desc?.sdp || this.#buildSdp()
+      const full = { type, sdp }
+      this.localDescription = full
+
+      if (type === 'offer') {
+        this.signalingState = 'have-local-offer'
+      } else if (type === 'answer') {
+        this.currentLocalDescription = full
+        this.currentRemoteDescription = this.remoteDescription
+        this.signalingState = 'stable'
+      }
+
+      queueMicrotask(() => {
+        if (this._closed) return
+        const ev = new Event('icecandidate')
+        ev.candidate = {
+          candidate: 'candidate:1 1 udp 2122260223 127.0.0.1 54321 typ host',
+          sdpMid: '0',
+          sdpMLineIndex: 0
+        }
+        this.dispatchEvent(ev)
+      })
+
+      if (type === 'answer') {
+        this.#tryLinkEndpoints()
+      }
+    }
+
+    async setRemoteDescription (desc) {
+      if (this._closed) throw new Error('PeerConnection closed')
+      this.remoteDescription = { type: desc.type, sdp: desc.sdp }
+
+      if (desc.type === 'offer') {
+        this.signalingState = 'have-remote-offer'
+      } else if (desc.type === 'answer') {
+        this.currentRemoteDescription = this.remoteDescription
+        this.currentLocalDescription = this.localDescription
+        this.signalingState = 'stable'
+        this.#tryLinkEndpoints()
+      }
+    }
+
+    async addIceCandidate () {
+      // No-op for in-memory loopback transport
+    }
+
+    #extractRemoteUfrag () {
+      const sdp = this.currentRemoteDescription?.sdp || ''
+      const m = sdp.match(/a=ice-ufrag:([0-9a-f]+)/i)
+      return m ? m[1] : null
+    }
+
+    #tryLinkEndpoints () {
+      if (this._closed || this._pairedPc || this.signalingState !== 'stable') return
+      const remoteUfrag = this.#extractRemoteUfrag()
+      if (!remoteUfrag) return
+      const remotePc = endpoints.get(remoteUfrag)
+      if (!remotePc || remotePc._closed || remotePc.signalingState !== 'stable') return
+      if (remotePc.#extractRemoteUfrag() !== this.ufrag) return
+
+      if (!canLink(this.localPeerId, this.remotePeerId) || !canLink(remotePc.localPeerId, remotePc.remotePeerId)) {
+        this.iceConnectionState = 'failed'
+        this.connectionState = 'failed'
+        remotePc.iceConnectionState = 'failed'
+        remotePc.connectionState = 'failed'
+        this.dispatchEvent(new Event('iceconnectionstatechange'))
+        remotePc.dispatchEvent(new Event('iceconnectionstatechange'))
+        return
+      }
+
+      this._pairedPc = remotePc
+      remotePc._pairedPc = this
+
+      this.iceConnectionState = 'connected'
+      this.connectionState = 'connected'
+      remotePc.iceConnectionState = 'connected'
+      remotePc.connectionState = 'connected'
+
+      this.dispatchEvent(new Event('iceconnectionstatechange'))
+      this.dispatchEvent(new Event('connectionstatechange'))
+      remotePc.dispatchEvent(new Event('iceconnectionstatechange'))
+      remotePc.dispatchEvent(new Event('connectionstatechange'))
+
+      for (const [id, dcA] of this.channels.entries()) {
+        const dcB = remotePc.channels.get(id)
+        if (!dcB) continue
+        dcA._peerChannel = dcB
+        dcB._peerChannel = dcA
+        queueMicrotask(() => {
+          if (this._closed || remotePc._closed) return
+          dcA.readyState = 'open'
+          dcB.readyState = 'open'
+          dcA.dispatchEvent(new Event('open'))
+          dcB.dispatchEvent(new Event('open'))
+        })
+      }
+    }
+
+    close () {
+      if (this._closed) return
+      this._closed = true
+      endpoints.delete(this.ufrag)
+      this.connectionState = 'closed'
+      this.iceConnectionState = 'closed'
+      for (const dc of this.channels.values()) {
+        dc.close()
+      }
+    }
+  }
+
+  return {
+    createPeerConnection (pcConfig, context) {
+      return new MockRTCPeerConnection(pcConfig, context)
+    }
+  }
+}
+
+function waitForEvent (node, eventName, predicate = () => true, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off()
+      reject(new Error(`Timed out waiting for "${eventName}" on ${node.getDisplayHandle()}`))
+    }, timeoutMs)
+
+    const off = node.on(eventName, (detail) => {
+      if (predicate(detail)) {
+        clearTimeout(timer)
+        off()
+        resolve(detail)
+      }
+    })
+  })
+}
+
+describe('Deterministic @gg-done command parser & identity loader', () => {
+  it('parses !cmd and @gg-done <cmd> deterministically while ignoring code negations', () => {
+    assert.deepEqual(parseGgDoneCommand('!help'), { trigger: 'bang', cmd: 'help', arg: '' })
+    assert.deepEqual(parseGgDoneCommand('!echo hello mesh'), { trigger: 'bang', cmd: 'echo', arg: 'hello mesh' })
+    assert.deepEqual(parseGgDoneCommand('@gg-done wire'), { trigger: 'mention', cmd: 'wire', arg: '' })
+    assert.deepEqual(parseGgDoneCommand('@gg-done !seen @alice'), { trigger: 'mention', cmd: 'seen', arg: '@alice' })
+    assert.deepEqual(parseGgDoneCommand('~gg-done#a1b2 ping'), { trigger: 'mention', cmd: 'ping', arg: '' })
+
+    // Must ignore arbitrary !tokens like !important or !ready in chat discussions
+    assert.equal(parseGgDoneCommand('!important'), null)
+    assert.equal(parseGgDoneCommand('if (!ready) return'), null)
+
+    // Direct @gg-done mention with unknown subcommand yields deterministic unknown token
+    assert.deepEqual(parseGgDoneCommand('@gg-done bogus arg1'), {
+      trigger: 'mention',
+      cmd: 'unknown',
+      unknownCmd: 'bogus',
+      arg: 'arg1'
+    })
+  })
+
+  it('loads Ed25519 key + pre-signed @gg-done SSHSIG bundle from disk and falls back to ephemeral ~gg-done#xxxx', async () => {
+    const fallback = await loadNodeIdentity({ keyFile: null, sshsigFile: null })
+    assert.equal(fallback.identity.nick, 'gg-done')
+    assert.equal(fallback.identity.fingerprint.length, 4)
+    assert.equal(fallback.delegation, null)
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gg-done-id-'))
+    try {
+      const id = await createEd25519Identity('gg-done')
+      const exp = Math.floor(Date.now() / 1000) + 3600
+      const fixture = await generateEd25519SshFixture('gg-done', id.sessionPubkeyHex, exp)
+
+      const keyPath = path.join(tmpDir, 'gg-done.key.json')
+      const sigPath = path.join(tmpDir, 'gg-done.sshsig.json')
+      await fs.writeFile(keyPath, JSON.stringify({ spki: id.pubkey, pkcs8: id.pkcs8, nick: 'gg-done' }), 'utf8')
+      await fs.writeFile(sigPath, JSON.stringify({
+        ghUser: 'gg-done',
+        challenge: fixture.challenge,
+        sshsig: fixture.sshsig
+      }), 'utf8')
+
+      const loaded = await loadNodeIdentity({
+        keyFile: keyPath,
+        sshsigFile: sigPath,
+        strictFiles: true
+      })
+      assert.equal(loaded.identity.fingerprint, id.fingerprint)
+      assert.equal(loaded.delegation.ghUser, 'gg-done')
+      assert.ok(loaded.delegation.sshKeyFingerprint.startsWith('SHA256:'))
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Headless PeerNode + @gg-done bot over embedded Nostr relay & loopback DataChannels', () => {
+  it('discovers peers over Nostr, verifies DTLS + SSHSIG, and answers !help, !ping, !echo, !wire, !backlog, !seen, !uptime', async () => {
+    const server = createSignalingServer({ heartbeatMs: 0 })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const relayUrl = `ws://127.0.0.1:${port}/nostr`
+    const rtcNetwork = createInMemoryRtcNetwork()
+
+    const exp = Math.floor(Date.now() / 1000) + 3600
+    const botIdentity = await createEd25519Identity('gg-done')
+    const botFixture = await generateEd25519SshFixture('gg-done', botIdentity.sessionPubkeyHex, exp)
+
+    const aliceIdentity = await createEd25519Identity('alice')
+    const aliceFixture = await generateEd25519SshFixture('alice', aliceIdentity.sessionPubkeyHex, exp)
+
+    const keyDirectory = new Map([
+      ['gg-done', botFixture.authorizedKeyLine],
+      ['alice', aliceFixture.authorizedKeyLine]
+    ])
+
+    const mockFetchImpl = async (url) => {
+      const match = String(url).match(/\/users\/([^/]+)\/(keys|ssh_signing_keys)/)
+      const user = match ? decodeURIComponent(match[1]).toLowerCase() : ''
+      const line = keyDirectory.get(user)
+      if (!line) {
+        return { ok: false, status: 404, async json () { return {} } }
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json () {
+          return [{ id: 1, key: line }]
+        }
+      }
+    }
+
+    const botNode = createPeerNode({
+      peerId: 'p_bot_0001',
+      identity: botIdentity,
+      delegation: {
+        ghUser: 'gg-done',
+        challenge: botFixture.challenge,
+        sshsig: botFixture.sshsig
+      },
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const aliceNode = createPeerNode({
+      peerId: 'p_alice_9001',
+      identity: aliceIdentity,
+      delegation: {
+        ghUser: 'alice',
+        challenge: aliceFixture.challenge,
+        sshsig: aliceFixture.sshsig
+      },
+      relays: [relayUrl],
+      rooms: ['#lobby'],
+      rtcFactory: rtcNetwork,
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    let fixedNowMs = Date.now()
+    const bot = attachGgDoneBot(botNode, {
+      maxCommands: 20,
+      windowMs: 5000,
+      nowFn: () => fixedNowMs
+    })
+
+    try {
+      const openBotToAlice = waitForEvent(botNode, 'peer-open', (d) => d.peerId === 'p_alice_9001')
+      const openAliceToBot = waitForEvent(aliceNode, 'peer-open', (d) => d.peerId === 'p_bot_0001')
+
+      await botNode.start()
+      await aliceNode.start()
+      await Promise.all([openBotToAlice, openAliceToBot])
+
+      assert.equal(botNode.getDisplayHandle(), '@gg-done')
+      assert.equal(botNode.getPeerSession('p_alice_9001').dtlsStatus, 'verified')
+      assert.equal(aliceNode.getPeerSession('p_bot_0001').dtlsStatus, 'verified')
+
+      // 1. !echo <text>
+      const echoReplyPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[echo]'))
+      await aliceNode.sendRoomMessage('#lobby', '!echo deterministic mesh check', {
+        ts: fixedNowMs - 12
+      })
+      const echoReply = await echoReplyPromise
+      assert.equal(echoReply.ghUser, 'gg-done')
+      assert.match(echoReply.body, /caller=@alice \(Ed25519\+SSHSIG verified\)/)
+      assert.match(echoReply.body, /bytes=24 B/)
+      assert.match(echoReply.body, /delta=\+12ms/)
+      assert.match(echoReply.body, /text="deterministic mesh check"/)
+
+      // 2. @gg-done wire (triggered via /gg wire browser alias format)
+      const wireReplyPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[wire]'))
+      await aliceNode.sendRoomMessage('#lobby', '@gg-done wire')
+      const wireReply = await wireReplyPromise
+      assert.match(wireReply.body, /peer=@alice/)
+      assert.match(wireReply.body, /role=polite \(daemon=impolite\)/)
+      assert.match(wireReply.body, /dtls=verified \(sha-256 /)
+      assert.match(wireReply.body, /cand=host \(ice=connected\)/)
+      assert.match(wireReply.body, /sctp=\[ch0:chat=open, ch1:telemetry=open\]/)
+      assert.match(wireReply.body, /rx=\d+ B tx=\d+ B/)
+
+      // 3. !backlog
+      const backlogPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[backlog]'))
+      await aliceNode.sendRoomMessage('#lobby', '!backlog')
+      const backlogReply = await backlogPromise
+      assert.match(backlogReply.body, /#lobby: \d+\/250 msgs, 1 peer\(s\)/)
+      assert.match(backlogReply.body, /#general: 0\/250 msgs, 0 peer\(s\)/)
+      assert.match(backlogReply.body, /#webrtc: 0\/250 msgs, 0 peer\(s\)/)
+
+      // 4. !seen @alice
+      fixedNowMs += 5000
+      const seenPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[seen]'))
+      await aliceNode.sendRoomMessage('#lobby', '!seen @alice', { ts: fixedNowMs })
+      const seenReply = await seenPromise
+      assert.match(seenReply.body, /\[seen\] @alice last verified in #lobby at 20\d\d-/)
+
+      // 5. !help & !uptime
+      const helpPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[gg-done] deterministic'))
+      await aliceNode.sendRoomMessage('#lobby', '!help')
+      const helpReply = await helpPromise
+      assert.match(helpReply.body, /!ping/)
+      assert.match(helpReply.body, /!uptime/)
+
+      const uptimePromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.startsWith('[uptime]'))
+      await aliceNode.sendRoomMessage('#lobby', '!uptime')
+      const uptimeReply = await uptimePromise
+      assert.ok(uptimeReply.body.includes(`node=${process.version}`))
+      assert.match(uptimeReply.body, /rss=\d+\.\d MiB/)
+    } finally {
+      bot.detach()
+      await aliceNode.stop()
+      await botNode.stop()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('syncs bounded 250-msg ring buffer + JSONL snapshot to late joiners and prevents bot self/twin loops & spam', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gg-done-sync-'))
+    const snapshotPath = path.join(tmpDir, 'history.jsonl')
+    const server = createSignalingServer({ heartbeatMs: 0 })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const relayUrl = `ws://127.0.0.1:${port}/nostr`
+
+    // Block direct link between earlyPeer (p_early) and latePeer (p_late) so only daemon bridges them
+    const rtcNetwork = createInMemoryRtcNetwork({
+      canLink (a, b) {
+        const pair = [a, b].sort().join(':')
+        return pair !== 'p_early:p_late'
+      }
+    })
+
+    const daemonNode = createPeerNode({
+      peerId: 'p_daemon',
+      rooms: ['#lobby'],
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      snapshotFile: snapshotPath,
+      maxHistoryPerRoom: DEFAULT_RING_BUFFER_MAX,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const twinBotNode = createPeerNode({
+      peerId: 'p_twin_bot',
+      nick: 'gg-done',
+      rooms: ['#lobby'],
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const earlyPeer = createPeerNode({
+      peerId: 'p_early',
+      nick: 'early',
+      rooms: ['#lobby'],
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      relayEnvelopes: false,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    let latePeer = null
+    let reloadedDaemon = null
+
+    let clockMs = Date.now()
+    const botA = attachGgDoneBot(daemonNode, {
+      maxCommands: 3,
+      windowMs: 5000,
+      nowFn: () => clockMs
+    })
+    const botB = attachGgDoneBot(twinBotNode, {
+      maxCommands: 3,
+      windowMs: 5000,
+      nowFn: () => clockMs
+    })
+
+    try {
+      const p1 = waitForEvent(daemonNode, 'peer-open', (d) => d.peerId === 'p_early')
+      const p2 = waitForEvent(earlyPeer, 'peer-open', (d) => d.peerId === 'p_daemon')
+      const p3 = waitForEvent(daemonNode, 'peer-open', (d) => d.peerId === 'p_twin_bot')
+      const p4 = waitForEvent(twinBotNode, 'peer-open', (d) => d.peerId === 'p_daemon')
+
+      await daemonNode.start()
+      await twinBotNode.start()
+      await earlyPeer.start()
+      await Promise.all([p1, p2, p3, p4])
+
+      // Twin bot sends "!ping" -> daemon bot MUST ignore messages from other gg-done bots (zero echo loops!)
+      await twinBotNode.sendRoomMessage('#lobby', '!ping', { meta: { bot: true } })
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      assert.equal(botA.stats.replied, 0)
+      assert.ok(botA.stats.ignoredSelfOrBot >= 1)
+
+      // Per-peer rate limit: 5 rapid !ping commands from earlyPeer within 5s -> max 3 replies, 2 rate-limited
+      for (let i = 0; i < 5; i++) {
+        await earlyPeer.sendRoomMessage('#lobby', `!ping burst-${i}`, { ts: clockMs + i })
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      assert.equal(botA.stats.replied, 3)
+      assert.equal(botA.stats.rateLimited, 2)
+      assert.equal(botB.stats.replied, 3)
+      assert.equal(botB.stats.rateLimited, 2)
+
+      // Now latePeer joins (with direct link to earlyPeer blocked!)
+      latePeer = createPeerNode({
+        peerId: 'p_late',
+        nick: 'late',
+        rooms: ['#lobby'],
+        relays: [relayUrl],
+        rtcFactory: rtcNetwork,
+        relayEnvelopes: false,
+        reconnectRelays: false,
+        pingIntervalMs: 0,
+        presenceIntervalMs: 0
+      })
+
+      const backfilled = []
+      latePeer.on('gossip-message', (m) => backfilled.push(m))
+
+      const lateOpen = waitForEvent(latePeer, 'peer-open', (d) => d.peerId === 'p_daemon')
+      await latePeer.start()
+      await lateOpen
+      await new Promise((resolve) => setTimeout(resolve, 120))
+
+      // Late joiner backfilled the room history via sync:have -> sync:backfill from daemonNode
+      assert.ok(backfilled.length >= 8)
+      assert.ok(backfilled.some((m) => m.body === '!ping burst-0'))
+      // And daemon bot did NOT re-trigger replies during gossip backfill
+      assert.equal(botA.stats.replied, 3)
+
+      // 1-hop ttl:1 signed envelope relay: earlyPeer sends a message -> latePeer has NO direct link to earlyPeer,
+      // yet receives earlyPeer's signed message via daemonNode with earlyPeer's verified Ed25519 signature intact!
+      const relayedMsgPromise = waitForEvent(
+        latePeer,
+        'chat-message',
+        (m) => m.body === 'bridged across partition'
+      )
+      await earlyPeer.sendRoomMessage('#lobby', 'bridged across partition')
+      const relayedMsg = await relayedMsgPromise
+      assert.equal(relayedMsg.nick, 'early')
+      assert.equal(relayedMsg.pubkey, earlyPeer.identity.pubkey)
+      assert.equal(relayedMsg.verified, true)
+      assert.ok(daemonNode.totals.relayedEnvelopes >= 1)
+
+      // Verify 250-cap ring buffer bound and JSONL disk snapshot reload
+      for (let i = 0; i < 255; i++) {
+        await daemonNode.sendRoomMessage('#lobby', `cap-msg-${i}`, {
+          ts: clockMs + 10000 + i
+        })
+      }
+      assert.equal(daemonNode.getRoomHistory('#lobby').length, 250)
+      await daemonNode.stop()
+
+      reloadedDaemon = createPeerNode({
+        peerId: 'p_daemon_reloaded',
+        rooms: ['#lobby'],
+        relays: [],
+        rtcFactory: rtcNetwork,
+        snapshotFile: snapshotPath,
+        reconnectRelays: false,
+        pingIntervalMs: 0,
+        presenceIntervalMs: 0
+      })
+      await reloadedDaemon.start()
+      const reloadedHistory = reloadedDaemon.getRoomHistory('#lobby')
+      assert.equal(reloadedHistory.length, 250)
+      assert.equal(reloadedHistory[249].body, 'cap-msg-254')
+    } finally {
+      botA.detach()
+      botB.detach()
+      await latePeer?.stop()
+      await earlyPeer.stop()
+      await twinBotNode.stop()
+      await daemonNode.stop()
+      await reloadedDaemon?.stop()
+      await new Promise((resolve) => server.close(resolve))
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
