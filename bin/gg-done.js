@@ -19,6 +19,7 @@ const SUPPORTED_SET = new Set(SUPPORTED_BOT_COMMANDS)
 const DEFAULT_MAX_COMMANDS = 3
 const DEFAULT_WINDOW_MS = 5000
 const MAX_ECHO_CHARS = 512
+const MAX_RATE_TRACKED_PEERS = 1024
 
 const textEncoder = new TextEncoder()
 
@@ -201,15 +202,31 @@ export function attachGgDoneBot (peerNode, options = {}) {
     rateLimited: 0
   }
 
+  function pruneStaleRateWindows (cutoff) {
+    for (const [key, timestamps] of rateWindowsByPeer.entries()) {
+      const live = timestamps.filter((ts) => ts > cutoff)
+      if (live.length === 0) {
+        rateWindowsByPeer.delete(key)
+      } else if (live.length !== timestamps.length) {
+        rateWindowsByPeer.set(key, live)
+      }
+    }
+    while (rateWindowsByPeer.size > MAX_RATE_TRACKED_PEERS) {
+      const oldestKey = rateWindowsByPeer.keys().next().value
+      if (!oldestKey) break
+      rateWindowsByPeer.delete(oldestKey)
+    }
+  }
+
   function consumePeerQuota (peerKey, nowMs) {
     const cutoff = nowMs - windowMs
-    const prev = rateWindowsByPeer.get(peerKey) || []
-    const active = prev.filter((ts) => ts > cutoff)
+    pruneStaleRateWindows(cutoff)
+    const active = rateWindowsByPeer.get(peerKey) || []
     if (active.length >= maxCommands) {
-      rateWindowsByPeer.set(peerKey, active)
       return false
     }
     active.push(nowMs)
+    rateWindowsByPeer.delete(peerKey)
     rateWindowsByPeer.set(peerKey, active)
     return true
   }
@@ -264,6 +281,10 @@ export function attachGgDoneBot (peerNode, options = {}) {
 
   return {
     stats,
+    getTrackedRatePeers () {
+      pruneStaleRateWindows(nowFn() - windowMs)
+      return rateWindowsByPeer.size
+    },
     detach () {
       unsubscribe()
       rateWindowsByPeer.clear()

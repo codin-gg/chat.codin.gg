@@ -19,11 +19,37 @@ import { hashArrayBufferSha256Async } from './worker-client.js'
 const IDENTITY_STORAGE_KEY = 'chat.codin.gg:identity:v1'
 const DELEGATION_STORAGE_KEY = 'chat.codin.gg:delegation:v1'
 const SESSION_PEER_ID_KEY = 'chat.codin.gg:peerId:v2'
-const STUN_SERVER = 'stun:stun.cloudflare.com:3478'
-const CHUNK_SIZE = 16384
+const ICE_SERVERS_STORAGE_KEY = 'chat.codin.gg:iceServers:v1'
+
+export const DEFAULT_ICE_SERVERS = Object.freeze([
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.codin.gg:3478' }
+])
+
+export const SAFE_INLINE_MIMES = Object.freeze([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif'
+])
+const SAFE_INLINE_MIME_SET = new Set(SAFE_INLINE_MIMES)
+
+export const CHUNK_SIZE = 16384
 const BUFFER_LOW_THRESHOLD = 65536
 const BUFFER_HIGH_WATER = 262144
-const MAX_FILE_BYTES = 50 * 1024 * 1024
+export const MAX_FILE_BYTES = 50 * 1024 * 1024
+export const MAX_ACTIVE_TRANSFERS_PER_PEER = 1
+export const MAX_ACTIVE_TRANSFERS_GLOBAL = 4
+export const FILE_TRANSFER_INACTIVITY_MS = 60 * 1000
+export const MAX_ENVELOPE_BODY_CHARS = 32768
+const MAX_GOSSIP_IDS = 500
+const MAX_GOSSIP_BACKFILL_BATCH = 50
+const MAX_KNOWN_ENVELOPE_IDS_PER_ROOM = 1000
+const MAX_VERIFIED_CLAIMS_CACHE = 512
+const MAX_SEEN_SIGNAL_MSG_IDS = 4096
+const MAX_PRESENCE_TS_TRACKED = 1024
+const RELAY_OPEN_DEBOUNCE_MS = 800
+const ICE_DISCONNECTED_RECOVERY_MS = 3500
 const PING_INTERVAL_MS = 3000
 const STATS_INTERVAL_MS = 2500
 const PRESENCE_HEARTBEAT_MS = 25000
@@ -43,6 +69,63 @@ function randomDefaultNick () {
   const prefixes = ['node', 'peer', 'mesh', 'wire', 'sctp', 'dtls', 'echo', 'flux']
   const idx = globalThis.crypto.getRandomValues(new Uint8Array(1))[0] % prefixes.length
   return prefixes[idx]
+}
+
+export function sanitizeFileMime (rawMime) {
+  if (typeof rawMime !== 'string') return 'application/octet-stream'
+  const essence = rawMime.split(';')[0].trim().toLowerCase()
+  return SAFE_INLINE_MIME_SET.has(essence) ? essence : 'application/octet-stream'
+}
+
+function isValidIceServerUrl (url) {
+  return typeof url === 'string' && /^(?:stuns?|turns?):[^\s]+$/i.test(url.trim())
+}
+
+export function resolveIceServers (customOverride = null) {
+  const servers = DEFAULT_ICE_SERVERS.map((s) => ({ urls: s.urls }))
+  const seenUrls = new Set(servers.map((s) => s.urls))
+
+  let rawCustom = customOverride
+  if (rawCustom === null) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const stored = localStorage.getItem(ICE_SERVERS_STORAGE_KEY)
+        if (stored) {
+          rawCustom = JSON.parse(stored)
+        }
+      }
+    } catch {
+      rawCustom = null
+    }
+  }
+
+  const candidateList = Array.isArray(rawCustom)
+    ? rawCustom
+    : (Array.isArray(rawCustom?.iceServers) ? rawCustom.iceServers : [])
+
+  for (const entry of candidateList) {
+    if (!entry || typeof entry !== 'object') continue
+    const urls = Array.isArray(entry.urls)
+      ? entry.urls.filter(isValidIceServerUrl).map((u) => u.trim())
+      : (isValidIceServerUrl(entry.urls) ? [entry.urls.trim()] : [])
+    if (urls.length === 0) continue
+
+    const filteredUrls = urls.filter((u) => {
+      if (seenUrls.has(u) && !entry.username && !entry.credential) return false
+      seenUrls.add(u)
+      return true
+    })
+    if (filteredUrls.length === 0) continue
+
+    const cleanServer = {
+      urls: filteredUrls.length === 1 ? filteredUrls[0] : filteredUrls
+    }
+    if (typeof entry.username === 'string') cleanServer.username = entry.username
+    if (typeof entry.credential === 'string') cleanServer.credential = entry.credential
+    servers.push(cleanServer)
+  }
+
+  return servers
 }
 
 async function computeKeyFingerprints (spkiBytes) {
@@ -107,26 +190,28 @@ async function importStoredKeys (alg, spkiB64, pkcs8B64) {
 
 export async function loadOrCreateIdentity () {
   try {
-    const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && parsed.spki && parsed.pkcs8 && parsed.alg) {
-        const { publicKey, privateKey, spkiBytes } = await importStoredKeys(
-          parsed.alg,
-          parsed.spki,
-          parsed.pkcs8
-        )
-        const fp = await computeKeyFingerprints(spkiBytes)
-        const rawEd = extractEd25519RawFromSpki(spkiBytes)
-        return {
-          nick: (parsed.nick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon',
-          alg: parsed.alg,
-          pubkey: parsed.spki,
-          sessionPubkeyHex: rawEd ? bytesToHex(rawEd) : null,
-          fingerprint: fp.short,
-          fullFingerprint: fp.full,
-          publicKey,
-          privateKey
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && parsed.spki && parsed.pkcs8 && parsed.alg) {
+          const { publicKey, privateKey, spkiBytes } = await importStoredKeys(
+            parsed.alg,
+            parsed.spki,
+            parsed.pkcs8
+          )
+          const fp = await computeKeyFingerprints(spkiBytes)
+          const rawEd = extractEd25519RawFromSpki(spkiBytes)
+          return {
+            nick: (parsed.nick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon',
+            alg: parsed.alg,
+            pubkey: parsed.spki,
+            sessionPubkeyHex: rawEd ? bytesToHex(rawEd) : null,
+            fingerprint: fp.short,
+            fullFingerprint: fp.full,
+            publicKey,
+            privateKey
+          }
         }
       }
     }
@@ -154,8 +239,10 @@ export async function rotateIdentity (preserveNick) {
   }
 
   try {
-    localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(record))
-    localStorage.removeItem(DELEGATION_STORAGE_KEY)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(record))
+      localStorage.removeItem(DELEGATION_STORAGE_KEY)
+    }
   } catch {
     // Ignore storage quota or private mode
   }
@@ -174,6 +261,7 @@ export async function rotateIdentity (preserveNick) {
 
 export function persistIdentityNick (nick) {
   try {
+    if (typeof localStorage === 'undefined') return
     const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
     if (!raw) return
     const parsed = JSON.parse(raw)
@@ -187,6 +275,7 @@ export function persistIdentityNick (nick) {
 export function loadStoredDelegation (identity) {
   if (!identity || !identity.sessionPubkeyHex) return null
   try {
+    if (typeof localStorage === 'undefined') return null
     const raw = localStorage.getItem(DELEGATION_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
@@ -221,7 +310,9 @@ export function loadStoredDelegation (identity) {
 
 export function saveStoredDelegation (delegation) {
   try {
-    localStorage.setItem(DELEGATION_STORAGE_KEY, JSON.stringify(delegation))
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DELEGATION_STORAGE_KEY, JSON.stringify(delegation))
+    }
   } catch {
     // Ignore storage error
   }
@@ -229,7 +320,9 @@ export function saveStoredDelegation (delegation) {
 
 export function clearStoredDelegation () {
   try {
-    localStorage.removeItem(DELEGATION_STORAGE_KEY)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DELEGATION_STORAGE_KEY)
+    }
   } catch {
     // Ignore storage error
   }
@@ -269,13 +362,20 @@ function canonicalEnvelopeBytes (envelope) {
 }
 
 export async function signEnvelope (identity, envelope) {
-  const data = canonicalEnvelopeBytes(envelope)
+  const normalizedBody = typeof envelope.body === 'string'
+    ? envelope.body.slice(0, MAX_ENVELOPE_BODY_CHARS)
+    : ''
+  const cleanEnvelope = {
+    ...envelope,
+    body: normalizedBody
+  }
+  const data = canonicalEnvelopeBytes(cleanEnvelope)
   const signParams = identity.alg === 'Ed25519'
     ? { name: 'Ed25519' }
     : { name: 'ECDSA', hash: 'SHA-256' }
   const sigBuf = await globalThis.crypto.subtle.sign(signParams, identity.privateKey, data)
   return {
-    ...envelope,
+    ...cleanEnvelope,
     alg: identity.alg,
     pubkey: identity.pubkey,
     sig: bytesToBase64(new Uint8Array(sigBuf))
@@ -284,6 +384,9 @@ export async function signEnvelope (identity, envelope) {
 
 export async function verifyEnvelope (envelope) {
   if (!envelope || !envelope.pubkey || !envelope.sig || !envelope.alg) {
+    return false
+  }
+  if (typeof envelope.body === 'string' && envelope.body.length > MAX_ENVELOPE_BODY_CHARS) {
     return false
   }
   try {
@@ -307,22 +410,90 @@ export async function verifyEnvelope (envelope) {
   }
 }
 
-export function extractSdpFingerprints (sdp) {
+function canonicalPresenceBytes (payload) {
+  return textEncoder.encode(JSON.stringify([
+    payload.type || '',
+    payload.room || '',
+    payload.peerId || '',
+    payload.nostrPubkey || '',
+    payload.nick || '',
+    payload.fingerprint || '',
+    payload.ts || 0,
+    payload.claim || null
+  ]))
+}
+
+export async function signPresencePayload (identity, payload) {
+  const data = canonicalPresenceBytes(payload)
+  const signParams = identity.alg === 'Ed25519'
+    ? { name: 'Ed25519' }
+    : { name: 'ECDSA', hash: 'SHA-256' }
+  const sigBuf = await globalThis.crypto.subtle.sign(signParams, identity.privateKey, data)
+  return {
+    ...payload,
+    alg: identity.alg,
+    pubkey: identity.pubkey,
+    sig: bytesToBase64(new Uint8Array(sigBuf))
+  }
+}
+
+export async function verifyPresencePayload (payload) {
+  if (!payload || !payload.pubkey || !payload.sig || !payload.alg) {
+    return false
+  }
+  try {
+    const spkiBytes = base64ToBytes(payload.pubkey)
+    const fp = await computeKeyFingerprints(spkiBytes)
+    if (payload.fingerprint && fp.short !== payload.fingerprint) {
+      return false
+    }
+    const importAlg = payload.alg === 'Ed25519'
+      ? { name: 'Ed25519' }
+      : { name: 'ECDSA', namedCurve: 'P-256' }
+    const verifyAlg = payload.alg === 'Ed25519'
+      ? { name: 'Ed25519' }
+      : { name: 'ECDSA', hash: 'SHA-256' }
+    const publicKey = await globalThis.crypto.subtle.importKey('spki', spkiBytes, importAlg, false, ['verify'])
+    const sigBytes = base64ToBytes(payload.sig)
+    const data = canonicalPresenceBytes(payload)
+    return await globalThis.crypto.subtle.verify(verifyAlg, publicKey, sigBytes, data)
+  } catch {
+    return false
+  }
+}
+
+function normalizeFingerprintValue (raw) {
+  return String(raw || '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+export function extractAllNormalizedSdpFingerprints (sdp) {
   if (typeof sdp !== 'string') return []
   const matches = []
   const lines = sdp.split(/\r?\n/)
   for (const line of lines) {
-    if (line.startsWith('a=fingerprint:')) {
-      matches.push(line.slice('a=fingerprint:'.length).trim())
+    const match = line.match(/^\s*a=fingerprint:(.*)$/i)
+    if (match) {
+      matches.push(normalizeFingerprintValue(match[1]))
     }
   }
-  return [...new Set(matches)]
+  return matches
+}
+
+export function extractSdpFingerprints (sdp) {
+  return [...new Set(extractAllNormalizedSdpFingerprints(sdp))]
 }
 
 export function extractSha256Fingerprint (sdp) {
-  const fps = extractSdpFingerprints(sdp)
-  const sha256 = fps.find((f) => f.toLowerCase().startsWith('sha-256 '))
-  return sha256 ? sha256.toLowerCase() : null
+  const all = extractAllNormalizedSdpFingerprints(sdp)
+  if (all.length === 0) return null
+  const first = all[0]
+  if (!first.startsWith('sha-256 ')) return null
+  for (let i = 1; i < all.length; i++) {
+    if (all[i] !== first) {
+      return null
+    }
+  }
+  return first
 }
 
 function canonicalDtlsProofBytes ({ from, to, room, dtlsFingerprint, ts }) {
@@ -330,13 +501,13 @@ function canonicalDtlsProofBytes ({ from, to, room, dtlsFingerprint, ts }) {
     from,
     to,
     room,
-    dtlsFingerprint: String(dtlsFingerprint || '').toLowerCase(),
+    dtlsFingerprint: normalizeFingerprintValue(dtlsFingerprint),
     ts
   }))
 }
 
 export async function signDtlsProof (identity, { from, to, room, dtlsFingerprint, ts = Date.now() }) {
-  const normalizedFp = String(dtlsFingerprint || '').toLowerCase()
+  const normalizedFp = normalizeFingerprintValue(dtlsFingerprint)
   const payload = { from, to, room, dtlsFingerprint: normalizedFp, ts }
   const data = canonicalDtlsProofBytes(payload)
   const signParams = identity.alg === 'Ed25519'
@@ -359,8 +530,8 @@ export async function verifyDtlsProof (proof, {
   expectedPubkey = null,
   nowMs = Date.now()
 }) {
-  const remoteSha256 = extractSha256Fingerprint(remoteSdp)
-  if (!remoteSha256) {
+  const allRemoteFingerprints = extractAllNormalizedSdpFingerprints(remoteSdp)
+  if (allRemoteFingerprints.length === 0 || !allRemoteFingerprints.some((fp) => fp.startsWith('sha-256 '))) {
     return { valid: false, error: 'Remote SDP missing a=fingerprint:sha-256' }
   }
   if (!proof || typeof proof !== 'object') {
@@ -372,7 +543,12 @@ export async function verifyDtlsProof (proof, {
   if (typeof proof.ts !== 'number' || Math.abs(nowMs - proof.ts) > DTLS_PROOF_MAX_AGE_MS) {
     return { valid: false, error: 'DTLS proof timestamp expired or out of window' }
   }
-  if (String(proof.dtlsFingerprint || '').toLowerCase() !== remoteSha256) {
+
+  const normalizedProofFp = normalizeFingerprintValue(proof.dtlsFingerprint)
+  if (!normalizedProofFp.startsWith('sha-256 ')) {
+    return { valid: false, error: 'DTLS proof must bind a sha-256 fingerprint' }
+  }
+  if (allRemoteFingerprints.some((fp) => fp !== normalizedProofFp)) {
     return {
       valid: false,
       error: 'DTLS fingerprint mismatch (SDP != signed proof)'
@@ -402,7 +578,7 @@ export async function verifyDtlsProof (proof, {
     }
     return {
       valid: true,
-      dtlsFingerprint: remoteSha256,
+      dtlsFingerprint: normalizedProofFp,
       pubkey: proof.pubkey
     }
   } catch (err) {
@@ -427,7 +603,7 @@ export function parseIceCandidate (candidateStr) {
   }
 }
 
-function packFileChunk (transferIdHex, chunkIndex, totalChunks, sliceBytes) {
+export function packFileChunk (transferIdHex, chunkIndex, totalChunks, sliceBytes) {
   const idBytes = hexToBytes(transferIdHex.padEnd(32, '0').slice(0, 32))
   const packet = new Uint8Array(24 + sliceBytes.byteLength)
   packet.set(idBytes, 0)
@@ -438,7 +614,7 @@ function packFileChunk (transferIdHex, chunkIndex, totalChunks, sliceBytes) {
   return packet.buffer
 }
 
-function unpackFileChunk (arrayBuffer) {
+export function unpackFileChunk (arrayBuffer) {
   if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength < 24) return null
   const bytes = new Uint8Array(arrayBuffer)
   const view = new DataView(arrayBuffer)
@@ -483,8 +659,13 @@ export class PeerMesh extends EventTarget {
     super()
     this.identity = identity
     this.delegation = loadStoredDelegation(identity)
-    this.localPeerId = getOrCreateSessionPeerId(identity.fingerprint)
+    this.localPeerId = options.peerId || getOrCreateSessionPeerId(identity.fingerprint)
     this.signaling = options.signaling || new NostrSignalingPool()
+    this.rtcFactory = options.rtcFactory || ((cfg) => new RTCPeerConnection(cfg))
+    this.iceServersOverride = options.iceServers || null
+    this.fileInactivityTimeoutMs = options.fileInactivityTimeoutMs ?? FILE_TRANSFER_INACTIVITY_MS
+    this.iceDisconnectedTimeoutMs = options.iceDisconnectedTimeoutMs ?? ICE_DISCONNECTED_RECOVERY_MS
+    this.relayOpenDebounceMs = options.relayOpenDebounceMs ?? RELAY_OPEN_DEBOUNCE_MS
     this.wsState = 'disconnected'
     this.destroyed = false
     this.tabInstanceId = randomHex(6)
@@ -502,6 +683,12 @@ export class PeerMesh extends EventTarget {
 
     /** @type {Map<string, object>} */
     this.peers = new Map()
+    /** @type {Map<string, Promise<void>>} */
+    this.signalQueues = new Map()
+    /** @type {Set<string>} */
+    this.seenSignalMsgIds = new Set()
+    /** @type {Map<string, number>} */
+    this.lastPresenceTsByPeerId = new Map()
     /** @type {Map<string, object>} */
     this.verifiedClaimsByPeerId = new Map()
     /** @type {Map<string, object>} */
@@ -515,6 +702,10 @@ export class PeerMesh extends EventTarget {
     /** @type {Array<object>} */
     this.wireLog = []
 
+    /** @type {Set<string>} */
+    this._pendingOpenRelayUrls = new Set()
+    this._relayOpenAnnounceTimer = null
+
     this.totals = {
       chatTxBytes: 0,
       chatRxBytes: 0,
@@ -524,23 +715,20 @@ export class PeerMesh extends EventTarget {
 
     this.#setupTabCollisionGuard()
     this.#bindSignalingEvents()
+    this.#bindNetworkEvents()
 
-    this.pingTimer = setInterval(() => this.#sendLatencyPings(), PING_INTERVAL_MS)
-    this.statsTimer = setInterval(() => this.#pollRtcStats(), STATS_INTERVAL_MS)
-    this.presenceTimer = setInterval(() => this.#heartbeatPresenceAndPrune(), PRESENCE_HEARTBEAT_MS)
-
-    if (typeof window !== 'undefined') {
-      this._onPageHide = () => {
-        for (const room of this.joinedRooms) {
-          this.signaling.publishRoomEphemeral(room, {
-            type: 'leave',
-            room,
-            peerId: this.localPeerId
-          }).catch(() => {})
-        }
-      }
-      window.addEventListener('pagehide', this._onPageHide)
-    }
+    this.pingTimer = options.pingIntervalMs === 0
+      ? null
+      : setInterval(() => this.#sendLatencyPings(), options.pingIntervalMs ?? PING_INTERVAL_MS)
+    this.statsTimer = options.statsIntervalMs === 0
+      ? null
+      : setInterval(() => this.#pollRtcStats(), options.statsIntervalMs ?? STATS_INTERVAL_MS)
+    this.presenceTimer = options.presenceIntervalMs === 0
+      ? null
+      : setInterval(() => this.#heartbeatPresenceAndPrune(), options.presenceIntervalMs ?? PRESENCE_HEARTBEAT_MS)
+    this.pingTimer?.unref?.()
+    this.statsTimer?.unref?.()
+    this.presenceTimer?.unref?.()
   }
 
   emit (name, detail) {
@@ -562,6 +750,99 @@ export class PeerMesh extends EventTarget {
     this.emit('wire-event', entry)
   }
 
+  #hasOpenSignalingRelay () {
+    if (typeof this.signaling.hasOpenRelay === 'function') {
+      return this.signaling.hasOpenRelay()
+    }
+    return this.signaling.getAggregateState?.() === 'connected'
+  }
+
+  #rememberSignalMsgId (peerId, msgId) {
+    if (typeof peerId !== 'string' || !peerId || typeof msgId !== 'string' || !msgId) {
+      return true
+    }
+    const key = `${peerId}:${msgId}`
+    if (this.seenSignalMsgIds.has(key)) {
+      return false
+    }
+    this.seenSignalMsgIds.add(key)
+    if (this.seenSignalMsgIds.size > MAX_SEEN_SIGNAL_MSG_IDS) {
+      const oldest = this.seenSignalMsgIds.values().next().value
+      if (oldest) this.seenSignalMsgIds.delete(oldest)
+    }
+    return true
+  }
+
+  #checkAndRecordPresenceTs (peerId, ts) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+      return true
+    }
+    const prev = this.lastPresenceTsByPeerId.get(peerId)
+    if (prev !== undefined && ts < prev) {
+      return false
+    }
+    this.lastPresenceTsByPeerId.delete(peerId)
+    this.lastPresenceTsByPeerId.set(peerId, ts)
+    if (this.lastPresenceTsByPeerId.size > MAX_PRESENCE_TS_TRACKED) {
+      const oldestKey = this.lastPresenceTsByPeerId.keys().next().value
+      if (oldestKey) this.lastPresenceTsByPeerId.delete(oldestKey)
+    }
+    return true
+  }
+
+  #rememberKnownEnvelopeId (room, envId) {
+    if (!this.knownEnvelopeIdsByRoom.has(room)) {
+      this.knownEnvelopeIdsByRoom.set(room, new Set())
+    }
+    const set = this.knownEnvelopeIdsByRoom.get(room)
+    if (set.has(envId)) return false
+    set.add(envId)
+    while (set.size > MAX_KNOWN_ENVELOPE_IDS_PER_ROOM) {
+      const oldest = set.values().next().value
+      if (!oldest) break
+      set.delete(oldest)
+    }
+    return true
+  }
+
+  #getCachedPubkeyClaim (pubkeyB64) {
+    const val = this.verifiedClaimsByPubkey.get(pubkeyB64)
+    if (!val) return null
+    this.verifiedClaimsByPubkey.delete(pubkeyB64)
+    this.verifiedClaimsByPubkey.set(pubkeyB64, val)
+    return val
+  }
+
+  #setCachedPubkeyClaim (pubkeyB64, claim) {
+    if (!pubkeyB64) return
+    if (this.verifiedClaimsByPubkey.has(pubkeyB64)) {
+      this.verifiedClaimsByPubkey.delete(pubkeyB64)
+    }
+    this.verifiedClaimsByPubkey.set(pubkeyB64, claim)
+    while (this.verifiedClaimsByPubkey.size > MAX_VERIFIED_CLAIMS_CACHE) {
+      const oldestKey = this.verifiedClaimsByPubkey.keys().next().value
+      if (!oldestKey) break
+      this.verifiedClaimsByPubkey.delete(oldestKey)
+    }
+  }
+
+  #enqueuePeerTask (remotePeerId, taskFn) {
+    const prev = this.signalQueues.get(remotePeerId) || Promise.resolve()
+    const next = prev
+      .then(() => {
+        if (this.destroyed) return
+        return taskFn()
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (this.signalQueues.get(remotePeerId) === next) {
+          this.signalQueues.delete(remotePeerId)
+        }
+      })
+    this.signalQueues.set(remotePeerId, next)
+    return next
+  }
+
   #setupTabCollisionGuard () {
     if (typeof BroadcastChannel === 'undefined') return
     try {
@@ -578,7 +859,6 @@ export class PeerMesh extends EventTarget {
             targetInstanceId: data.instanceId
           })
         } else if (data.type === 'collision' && data.targetInstanceId === this.tabInstanceId) {
-          // Duplicated browser tab cloned sessionStorage -> rotate per-tab peerId & Nostr transport keypair
           this.localPeerId = getOrCreateSessionPeerId(this.identity.fingerprint, true)
           this.signaling.rotateSessionKeys()
           this.logWire('SYS', `Isolated duplicated tab -> rotated session peerId ${this.localPeerId}`, {})
@@ -598,6 +878,50 @@ export class PeerMesh extends EventTarget {
     }
   }
 
+  #bindNetworkEvents () {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this._onPageHide = () => {
+        for (const room of this.joinedRooms) {
+          this.#sendLeaveSignal(room).catch(() => {})
+        }
+      }
+      this._onWindowOnline = () => {
+        if (this.destroyed) return
+        this.#handleNetworkInterfaceChange('online')
+      }
+      this._onWindowOffline = () => {
+        if (this.destroyed) return
+        this.logWire('SYS', 'Browser network offline; pausing ICE restarts until relay reconnects', {})
+      }
+      window.addEventListener('pagehide', this._onPageHide)
+      window.addEventListener('online', this._onWindowOnline)
+      window.addEventListener('offline', this._onWindowOffline)
+    }
+
+    const netConn = typeof navigator !== 'undefined' ? navigator.connection : null
+    if (netConn && typeof netConn.addEventListener === 'function') {
+      this._netConn = netConn
+      this._onNetConnChange = () => {
+        if (this.destroyed) return
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+        this.#handleNetworkInterfaceChange('connection-change')
+      }
+      netConn.addEventListener('change', this._onNetConnChange)
+    }
+  }
+
+  #handleNetworkInterfaceChange (reason) {
+    this.logWire('ICE', `Network interface switch (${reason}) -> checking relays & ICE paths`, { reason })
+    this.signaling.forceHealthCheckAndReconnect?.(reason)
+
+    for (const peer of this.peers.values()) {
+      const iceState = peer.pc?.iceConnectionState
+      if (iceState === 'disconnected' || iceState === 'failed' || peer.pendingIceRestart) {
+        this.#triggerOrQueueIceRestart(peer, reason)
+      }
+    }
+  }
+
   #bindSignalingEvents () {
     this.signaling.addEventListener('state', ({ detail }) => {
       this.wsState = detail.state
@@ -608,10 +932,13 @@ export class PeerMesh extends EventTarget {
       this.emit('relays-changed', { relays: detail.relays })
     })
 
-    this.signaling.addEventListener('relay-open', () => {
-      for (const room of this.joinedRooms) {
-        this.#announcePresence(room).catch(() => {})
+    this.signaling.addEventListener('relay-open', ({ detail }) => {
+      if (this.destroyed) return
+      if (detail?.url) {
+        this._pendingOpenRelayUrls.add(detail.url)
       }
+      this.#flushPendingIceRestarts()
+      this.#scheduleDebouncedRelayOpenPresence()
     })
 
     this.signaling.addEventListener('wire', ({ detail }) => {
@@ -621,6 +948,32 @@ export class PeerMesh extends EventTarget {
     this.signaling.addEventListener('signal', ({ detail }) => {
       this.#handleNostrSignal(detail).catch(() => {})
     })
+  }
+
+  #scheduleDebouncedRelayOpenPresence () {
+    if (this._relayOpenAnnounceTimer) return
+    this._relayOpenAnnounceTimer = setTimeout(() => {
+      this._relayOpenAnnounceTimer = null
+      if (this.destroyed) return
+      const targetUrls = [...this._pendingOpenRelayUrls]
+      this._pendingOpenRelayUrls.clear()
+      for (const room of this.joinedRooms) {
+        this.#announcePresence(room, {
+          targetRelayUrls: targetUrls.length > 0 ? targetUrls : null,
+          onlyReplaceable: true
+        }).catch(() => {})
+      }
+    }, this.relayOpenDebounceMs)
+    this._relayOpenAnnounceTimer?.unref?.()
+  }
+
+  #flushPendingIceRestarts () {
+    if (!this.#hasOpenSignalingRelay()) return
+    for (const peer of this.peers.values()) {
+      if (peer.pendingIceRestart) {
+        this.#triggerOrQueueIceRestart(peer, 'relay-reconnected')
+      }
+    }
   }
 
   getRelaySnapshots () {
@@ -667,29 +1020,55 @@ export class PeerMesh extends EventTarget {
     }
   }
 
-  async #announcePresence (room, replyUnicastPubkey = null) {
-    if (!this.joinedRooms.has(room)) return
-    const payload = {
+  async #sendLeaveSignal (room) {
+    const signedLeave = await signPresencePayload(this.identity, {
+      msgId: randomHex(8),
+      type: 'leave',
+      room,
+      peerId: this.localPeerId,
+      nostrPubkey: this.signaling.pubkey,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      claim: null,
+      ts: Date.now()
+    })
+    await this.signaling.publishRoomEphemeral(room, signedLeave)
+  }
+
+  async #announcePresence (room, options = {}) {
+    if (this.destroyed || !this.joinedRooms.has(room)) return
+    const replyUnicastPubkey = typeof options === 'string'
+      ? options
+      : (options?.replyUnicastPubkey || null)
+
+    const signedPayload = await signPresencePayload(this.identity, {
+      msgId: randomHex(8),
       type: 'announce',
       room,
       peerId: this.localPeerId,
       nostrPubkey: this.signaling.pubkey,
       nick: this.identity.nick,
       fingerprint: this.identity.fingerprint,
-      pubkey: this.identity.pubkey,
       claim: this.#buildClaimBundle(),
       ts: Date.now()
-    }
+    })
+
     if (replyUnicastPubkey) {
-      await this.signaling.publishRoomEphemeral(room, payload, replyUnicastPubkey)
+      await this.signaling.publishRoomEphemeral(room, signedPayload, replyUnicastPubkey)
     } else {
-      await this.signaling.publishRoomPresence(room, this.localPeerId, payload)
+      await this.signaling.publishRoomPresence(room, this.localPeerId, signedPayload, {
+        targetRelayUrls: options?.targetRelayUrls || null,
+        onlyReplaceable: Boolean(options?.onlyReplaceable)
+      })
     }
   }
 
   async #heartbeatPresenceAndPrune () {
+    if (this.destroyed) return
     const now = Date.now()
     let prunedAny = false
+
+    this.#pruneExpiredIncomingTransfers(now)
 
     for (const [room, members] of this.roomPeers.entries()) {
       for (const [peerId, meta] of [...members.entries()]) {
@@ -715,6 +1094,64 @@ export class PeerMesh extends EventTarget {
     }
   }
 
+  #evictStalePeersForPubkey (pubkeyB64, activePeerId) {
+    if (!pubkeyB64 || !activePeerId) return false
+    const staleIds = new Set()
+
+    for (const members of this.roomPeers.values()) {
+      for (const [candidateId, meta] of members.entries()) {
+        if (candidateId === activePeerId || candidateId === this.localPeerId) continue
+        if (meta.pubkey === pubkeyB64) {
+          staleIds.add(candidateId)
+        }
+      }
+    }
+    for (const [candidateId, conn] of this.peers.entries()) {
+      if (candidateId === activePeerId || candidateId === this.localPeerId) continue
+      if (conn.pubkey === pubkeyB64) {
+        staleIds.add(candidateId)
+      }
+    }
+
+    let evictedAny = false
+    for (const staleId of staleIds) {
+      const oldConn = this.peers.get(staleId)
+      const iceState = oldConn?.pc?.iceConnectionState
+      const connState = oldConn?.pc?.connectionState
+      const isActivelyHealthy = Boolean(
+        oldConn &&
+        oldConn.chatChannel?.readyState === 'open' &&
+        iceState !== 'disconnected' &&
+        iceState !== 'failed' &&
+        iceState !== 'closed' &&
+        connState !== 'disconnected' &&
+        connState !== 'failed' &&
+        connState !== 'closed'
+      )
+      if (isActivelyHealthy) continue
+
+      for (const [room, members] of this.roomPeers.entries()) {
+        if (members.has(staleId)) {
+          const oldMeta = members.get(staleId)
+          members.delete(staleId)
+          this.emit('room-presence', { room, action: 'leave', peer: oldMeta })
+          evictedAny = true
+        }
+      }
+      if (this.peers.has(staleId)) {
+        this.#destroyPeer(staleId)
+        evictedAny = true
+      }
+      this.lastPresenceTsByPeerId.delete(staleId)
+    }
+
+    if (evictedAny) {
+      this.#refreshRoomCounts()
+      this.emit('peers-changed', { peerId: activePeerId })
+    }
+    return evictedAny
+  }
+
   #refreshRoomCounts () {
     const defaults = ['#lobby', '#general', '#webrtc']
     const summaryMap = new Map()
@@ -735,16 +1172,12 @@ export class PeerMesh extends EventTarget {
 
   async loadCachedRoomHistory (room) {
     const cached = await loadRoomEnvelopes(room)
-    if (!this.knownEnvelopeIdsByRoom.has(room)) {
-      this.knownEnvelopeIdsByRoom.set(room, new Set())
-    }
-    const idSet = this.knownEnvelopeIdsByRoom.get(room)
     const verifiedItems = []
 
     for (const env of cached) {
       const valid = await verifyEnvelope(env)
       if (!valid) continue
-      idSet.add(env.id)
+      this.#rememberKnownEnvelopeId(room, env.id)
       let ghUser = null
       if (env.meta?.claim) {
         const claimCheck = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
@@ -788,7 +1221,6 @@ export class PeerMesh extends EventTarget {
 
     if (!alreadyJoined) {
       this.#announcePresence(room).catch(() => {})
-      // Trigger gossip catch-up on already-open peers sharing this newly joined room
       for (const peer of this.peers.values()) {
         if (peer.chatChannel?.readyState === 'open' && this.roomPeers.get(room)?.has(peer.peerId)) {
           this.#initiateGossipForRoom(peer, room).catch(() => {})
@@ -802,11 +1234,7 @@ export class PeerMesh extends EventTarget {
     if (!this.joinedRooms.has(room)) return
     this.joinedRooms.delete(room)
     this.roomPeers.delete(room)
-    this.signaling.publishRoomEphemeral(room, {
-      type: 'leave',
-      room,
-      peerId: this.localPeerId
-    }).catch(() => {})
+    this.#sendLeaveSignal(room).catch(() => {})
     this.signaling.unsubscribeRoom(room)
     this.#reconcilePeers()
     this.#refreshRoomCounts()
@@ -843,7 +1271,6 @@ export class PeerMesh extends EventTarget {
       throw new Error('Current browser session does not have an Ed25519 keypair')
     }
 
-    // Pure P2P verification against GitHub's /keys + /ssh_signing_keys (zero trusted server handle reservation)
     const localVerify = await verifyGitHubDelegation({
       ghUser,
       challenge,
@@ -865,7 +1292,7 @@ export class PeerMesh extends EventTarget {
 
     this.delegation = delegation
     saveStoredDelegation(delegation)
-    this.verifiedClaimsByPubkey.set(this.identity.pubkey, delegation)
+    this.#setCachedPubkeyClaim(this.identity.pubkey, delegation)
 
     for (const room of this.joinedRooms) {
       this.#announcePresence(room).catch(() => {})
@@ -903,6 +1330,7 @@ export class PeerMesh extends EventTarget {
     this.delegation = null
     clearStoredDelegation()
     this.verifiedClaimsByPubkey.delete(this.identity.pubkey)
+    this.verifiedClaimsByPeerId.delete(this.localPeerId)
 
     for (const room of this.joinedRooms) {
       this.#announcePresence(room).catch(() => {})
@@ -927,6 +1355,9 @@ export class PeerMesh extends EventTarget {
   }
 
   async replaceIdentity (newIdentity) {
+    if (this.identity?.pubkey) {
+      this.verifiedClaimsByPubkey.delete(this.identity.pubkey)
+    }
     this.identity = newIdentity
     this.delegation = null
     clearStoredDelegation()
@@ -951,7 +1382,7 @@ export class PeerMesh extends EventTarget {
     if (!pubkeyB64 || !claimPayload || !claimPayload.ghUser || !claimPayload.challenge || !claimPayload.sshsig) {
       return null
     }
-    const cached = this.verifiedClaimsByPubkey.get(pubkeyB64)
+    const cached = this.#getCachedPubkeyClaim(pubkeyB64)
     if (
       cached &&
       cached.challenge === claimPayload.challenge &&
@@ -980,14 +1411,19 @@ export class PeerMesh extends EventTarget {
       challenge: claimPayload.challenge,
       sshsig: claimPayload.sshsig
     }
-    this.verifiedClaimsByPubkey.set(pubkeyB64, verified)
+    this.#setCachedPubkeyClaim(pubkeyB64, verified)
     return verified
   }
 
   async #verifyRemotePeerClaim (peerId, pubkeyB64, claimPayload) {
     if (!claimPayload || !claimPayload.ghUser || !claimPayload.challenge || !claimPayload.sshsig) {
-      if (this.verifiedClaimsByPeerId.has(peerId)) {
-        this.verifiedClaimsByPeerId.delete(peerId)
+      const hadPeerClaim = this.verifiedClaimsByPeerId.delete(peerId)
+      if (pubkeyB64) {
+        this.verifiedClaimsByPubkey.delete(pubkeyB64)
+      }
+      const conn = this.peers.get(peerId)
+      if (conn) conn.verifiedClaim = null
+      if (hadPeerClaim) {
         this.emit('peers-changed', { peerId })
       }
       return null
@@ -1017,6 +1453,9 @@ export class PeerMesh extends EventTarget {
         return verified
       } else {
         this.verifiedClaimsByPeerId.delete(peerId)
+        if (pubkeyB64) this.verifiedClaimsByPubkey.delete(pubkeyB64)
+        const conn = this.peers.get(peerId)
+        if (conn) conn.verifiedClaim = null
         this.logWire('SYS', `Rejected invalid SSHSIG claim from ${peerId}`, { peerId })
         this.emit('peers-changed', { peerId })
         return null
@@ -1115,12 +1554,25 @@ export class PeerMesh extends EventTarget {
   }
 
   async #handleNostrSignal ({ room, nostrPubkey, payload }) {
-    if (!this.joinedRooms.has(room) || !payload || typeof payload !== 'object') return
+    if (this.destroyed || !this.joinedRooms.has(room) || !payload || typeof payload !== 'object') return
 
     switch (payload.type) {
       case 'announce': {
         const peerId = typeof payload.peerId === 'string' ? payload.peerId.trim() : ''
         if (!peerId || peerId === this.localPeerId || !/^[a-zA-Z0-9_-]{6,64}$/.test(peerId)) {
+          return
+        }
+        if (!this.#rememberSignalMsgId(peerId, payload.msgId)) {
+          return
+        }
+
+        let presenceVerified = false
+        if (payload.sig) {
+          presenceVerified = await verifyPresencePayload(payload)
+          if (!presenceVerified) return
+        }
+
+        if (!this.#checkAndRecordPresenceTs(peerId, payload.ts)) {
           return
         }
 
@@ -1137,7 +1589,12 @@ export class PeerMesh extends EventTarget {
           fingerprint: String(payload.fingerprint || '0000').replace(/[^a-f0-9]/gi, '').slice(0, 16) || '0000',
           pubkey: typeof payload.pubkey === 'string' ? payload.pubkey : '',
           claim: payload.claim || null,
+          remoteTs: typeof payload.ts === 'number' ? payload.ts : 0,
           lastSeen: Date.now()
+        }
+
+        if (presenceVerified && meta.pubkey) {
+          this.#evictStalePeersForPubkey(meta.pubkey, peerId)
         }
 
         roomMap.set(peerId, meta)
@@ -1152,14 +1609,17 @@ export class PeerMesh extends EventTarget {
 
         if (meta.claim && meta.pubkey) {
           this.#verifyRemotePeerClaim(peerId, meta.pubkey, meta.claim).catch(() => {})
-        } else if (!meta.claim && this.verifiedClaimsByPeerId.has(peerId)) {
+        } else if (!meta.claim) {
           this.verifiedClaimsByPeerId.delete(peerId)
+          if (existingConn) existingConn.verifiedClaim = null
+          if (presenceVerified && meta.pubkey) {
+            this.verifiedClaimsByPubkey.delete(meta.pubkey)
+          }
         }
 
         if (isNewInRoom) {
           this.emit('room-presence', { room, action: 'join', peer: meta })
-          // Immediately unicast our presence back so the newcomer discovers us in < 1 RTT
-          this.#announcePresence(room, meta.nostrPubkey).catch(() => {})
+          this.#announcePresence(room, { replyUnicastPubkey: meta.nostrPubkey }).catch(() => {})
         }
 
         this.#reconcilePeers()
@@ -1169,9 +1629,20 @@ export class PeerMesh extends EventTarget {
       }
 
       case 'leave': {
-        const peerId = payload.peerId
+        const peerId = typeof payload.peerId === 'string' ? payload.peerId.trim() : ''
+        if (!peerId || peerId === this.localPeerId) return
+        if (!this.#rememberSignalMsgId(peerId, payload.msgId)) {
+          return
+        }
+        if (payload.sig) {
+          const validLeave = await verifyPresencePayload(payload)
+          if (!validLeave) return
+        }
+        if (!this.#checkAndRecordPresenceTs(peerId, payload.ts)) {
+          return
+        }
         const roomMap = this.roomPeers.get(room)
-        if (roomMap && peerId && roomMap.has(peerId)) {
+        if (roomMap && roomMap.has(peerId)) {
           const meta = roomMap.get(peerId)
           roomMap.delete(peerId)
           this.emit('room-presence', { room, action: 'leave', peer: meta })
@@ -1187,11 +1658,14 @@ export class PeerMesh extends EventTarget {
       case 'ice': {
         if (!payload.from || payload.from === this.localPeerId) return
         if (payload.to && payload.to !== this.localPeerId) return
-        await this.#handleRtcSignal({
+        if (!this.#rememberSignalMsgId(payload.from, payload.msgId)) {
+          return
+        }
+        await this.#enqueuePeerTask(payload.from, () => this.#handleRtcSignal({
           ...payload,
           room,
           nostrPubkey
-        })
+        }))
         break
       }
 
@@ -1225,10 +1699,14 @@ export class PeerMesh extends EventTarget {
     }
   }
 
-  #createPeerConnection (remotePeerId, meta = {}) {
+  #createPeerConnection (remotePeerId, meta = {}, options = {}) {
     const polite = this.localPeerId < remotePeerId
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: STUN_SERVER }]
+    const pc = this.rtcFactory({
+      iceServers: resolveIceServers(this.iceServersOverride)
+    }, {
+      localPeerId: this.localPeerId,
+      remotePeerId,
+      polite
     })
 
     const peer = {
@@ -1245,8 +1723,13 @@ export class PeerMesh extends EventTarget {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
+      incomingOfferPending: Boolean(options.incomingOfferPending),
+      hasCompletedInitialNegotiation: false,
+      pendingIceRestart: false,
+      disconnectedTimer: null,
       dtlsStatus: 'pending',
       dtlsError: null,
+      establishedRemoteDtlsFp: null,
       rttMs: null,
       pingSeq: 0,
       selectedCandidateType: null,
@@ -1280,54 +1763,25 @@ export class PeerMesh extends EventTarget {
     this.#bindChatChannel(peer, chatChannel)
     this.#bindTelemetryChannel(peer, telemetryChannel)
 
-    pc.addEventListener('negotiationneeded', async () => {
-      if (!this.peers.has(remotePeerId)) return
-      const sharedRoom = this.#getSharedRooms(remotePeerId)[0]
-      if (!sharedRoom) return
-      try {
-        peer.makingOffer = true
-        await pc.setLocalDescription()
-        peer.localFingerprints = extractSdpFingerprints(pc.localDescription?.sdp)
-        const localSha256 = extractSha256Fingerprint(pc.localDescription?.sdp)
-        const dtlsProof = localSha256
-          ? await signDtlsProof(this.identity, {
-              from: this.localPeerId,
-              to: remotePeerId,
-              room: sharedRoom,
-              dtlsFingerprint: localSha256,
-              ts: Date.now()
-            })
-          : null
+    pc.addEventListener('negotiationneeded', () => {
+      if (this.destroyed || this.peers.get(remotePeerId) !== peer) return
+      if (peer.incomingOfferPending) return
+      if (pc.signalingState !== 'stable' || peer.makingOffer || peer.isSettingRemoteAnswerPending) return
 
-        this.logWire('SDP', `TX ${pc.localDescription.type} -> ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)} (NIP-01 kind:24242)`, {
-          peerId: remotePeerId,
-          role: polite ? 'polite' : 'impolite',
-          fingerprints: peer.localFingerprints
-        })
-
-        await this.signaling.publishRoomEphemeral(sharedRoom, {
-          type: pc.localDescription.type,
-          room: sharedRoom,
-          from: this.localPeerId,
-          to: remotePeerId,
-          pubkey: this.identity.pubkey,
-          nick: this.identity.nick,
-          fingerprint: this.identity.fingerprint,
-          claim: this.#buildClaimBundle(),
-          data: pc.localDescription,
-          dtlsProof
-        }, peer.nostrPubkey || null)
-      } catch (err) {
-        this.logWire('SDP', `Negotiation error with ${peer.nick}#${peer.fingerprint}: ${err.message}`, {
-          peerId: remotePeerId
-        })
-      } finally {
-        peer.makingOffer = false
-      }
+      this.#enqueuePeerTask(remotePeerId, async () => {
+        if (this.destroyed || this.peers.get(remotePeerId) !== peer || peer.pc !== pc) return
+        if (peer.incomingOfferPending) return
+        if (peer.hasCompletedInitialNegotiation && !peer.pendingIceRestart) return
+        if (pc.signalingState !== 'stable' || peer.makingOffer || peer.isSettingRemoteAnswerPending) return
+        const sharedRoom = this.#getSharedRooms(remotePeerId)[0]
+        if (!sharedRoom) return
+        await this.#sendLocalOffer(peer, sharedRoom, { iceRestart: Boolean(peer.pendingIceRestart) })
+      })
     })
 
-    pc.addEventListener('icecandidate', ({ candidate }) => {
-      if (!candidate) return
+    pc.addEventListener('icecandidate', (ev) => {
+      const candidate = ev?.candidate
+      if (!candidate || this.destroyed || this.peers.get(remotePeerId) !== peer) return
       const sharedRoom = this.#getSharedRooms(remotePeerId)[0]
       if (!sharedRoom) return
       const parsed = parseIceCandidate(candidate.candidate)
@@ -1340,6 +1794,8 @@ export class PeerMesh extends EventTarget {
         })
       }
       this.signaling.publishRoomEphemeral(sharedRoom, {
+        msgId: randomHex(8),
+        ts: Date.now(),
         type: 'ice',
         room: sharedRoom,
         from: this.localPeerId,
@@ -1349,17 +1805,43 @@ export class PeerMesh extends EventTarget {
     })
 
     pc.addEventListener('iceconnectionstatechange', () => {
-      this.logWire('ICE', `ICE state ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}: ${pc.iceConnectionState}`, {
+      if (this.destroyed || this.peers.get(remotePeerId) !== peer) return
+      const iceState = pc.iceConnectionState
+      this.logWire('ICE', `ICE state ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}: ${iceState}`, {
         peerId: remotePeerId,
-        iceState: pc.iceConnectionState
+        iceState
       })
-      if (pc.iceConnectionState === 'failed') {
-        pc.restartIce()
+
+      if (iceState === 'connected' || iceState === 'completed') {
+        if (peer.disconnectedTimer) {
+          clearTimeout(peer.disconnectedTimer)
+          peer.disconnectedTimer = null
+        }
+        peer.pendingIceRestart = false
+      } else if (iceState === 'disconnected') {
+        if (!peer.disconnectedTimer) {
+          peer.disconnectedTimer = setTimeout(() => {
+            peer.disconnectedTimer = null
+            if (this.destroyed || this.peers.get(remotePeerId) !== peer) return
+            if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+              this.#triggerOrQueueIceRestart(peer, 'ice-disconnected-timeout')
+            }
+          }, this.iceDisconnectedTimeoutMs)
+          peer.disconnectedTimer?.unref?.()
+        }
+      } else if (iceState === 'failed') {
+        if (peer.disconnectedTimer) {
+          clearTimeout(peer.disconnectedTimer)
+          peer.disconnectedTimer = null
+        }
+        this.#triggerOrQueueIceRestart(peer, 'ice-failed')
       }
+
       this.emit('peers-changed', { peerId: remotePeerId })
     })
 
     pc.addEventListener('connectionstatechange', () => {
+      if (this.destroyed || this.peers.get(remotePeerId) !== peer) return
       this.logWire('SCTP', `PeerConnection ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}: ${pc.connectionState}`, {
         peerId: remotePeerId,
         connState: pc.connectionState
@@ -1375,7 +1857,156 @@ export class PeerMesh extends EventTarget {
     return peer
   }
 
+  async #sendLocalOffer (peer, sharedRoom, { iceRestart = false } = {}) {
+    const { pc } = peer
+    const remotePeerId = peer.peerId
+    if (this.destroyed || this.peers.get(remotePeerId) !== peer) return false
+    if (pc.signalingState !== 'stable' || peer.makingOffer || peer.isSettingRemoteAnswerPending) {
+      return false
+    }
+
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false
+    if (!isOnline || !this.#hasOpenSignalingRelay()) {
+      peer.pendingIceRestart = true
+      return false
+    }
+
+    try {
+      peer.makingOffer = true
+      if (iceRestart && typeof pc.createOffer === 'function') {
+        const offer = await pc.createOffer({ iceRestart: true })
+        if (pc.signalingState !== 'stable') return false
+        await pc.setLocalDescription(offer)
+      } else if (pc.setLocalDescription.length > 0 && typeof pc.createOffer === 'function') {
+        const offer = await pc.createOffer()
+        if (pc.signalingState !== 'stable') return false
+        await pc.setLocalDescription(offer)
+      } else {
+        await pc.setLocalDescription()
+      }
+
+      const localDesc = pc.localDescription
+      if (!localDesc || localDesc.type !== 'offer') {
+        return false
+      }
+
+      peer.localFingerprints = extractSdpFingerprints(localDesc.sdp)
+      const localSha256 = extractSha256Fingerprint(localDesc.sdp)
+      const dtlsProof = localSha256
+        ? await signDtlsProof(this.identity, {
+            from: this.localPeerId,
+            to: remotePeerId,
+            room: sharedRoom,
+            dtlsFingerprint: localSha256,
+            ts: Date.now()
+          })
+        : null
+
+      if (this.destroyed || this.peers.get(remotePeerId) !== peer || peer.pc !== pc) {
+        return false
+      }
+
+      this.logWire('SDP', `TX ${localDesc.type}${iceRestart ? ' (iceRestart)' : ''} -> ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)} (NIP-01 kind:24242)`, {
+        peerId: remotePeerId,
+        role: peer.polite ? 'polite' : 'impolite',
+        fingerprints: peer.localFingerprints
+      })
+
+      const sent = await this.signaling.publishRoomEphemeral(sharedRoom, {
+        msgId: randomHex(8),
+        ts: Date.now(),
+        type: 'offer',
+        room: sharedRoom,
+        from: this.localPeerId,
+        to: remotePeerId,
+        pubkey: this.identity.pubkey,
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        claim: this.#buildClaimBundle(),
+        data: { type: localDesc.type, sdp: localDesc.sdp },
+        dtlsProof
+      }, peer.nostrPubkey || null)
+
+      if (!sent) {
+        peer.pendingIceRestart = true
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {})
+        }
+        return false
+      }
+
+      peer.pendingIceRestart = false
+      peer.hasCompletedInitialNegotiation = true
+      return true
+    } catch (err) {
+      this.logWire('SDP', `Negotiation error with ${peer.nick}#${peer.fingerprint}: ${err.message}`, {
+        peerId: remotePeerId
+      })
+      return false
+    } finally {
+      peer.makingOffer = false
+    }
+  }
+
+  #triggerOrQueueIceRestart (peer, reason) {
+    if (this.destroyed || this.peers.get(peer.peerId) !== peer) return
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false
+    if (!isOnline || !this.#hasOpenSignalingRelay()) {
+      peer.pendingIceRestart = true
+      this.logWire('ICE', `Queued ICE restart (${reason}) for ${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)} until relay reconnects`, {
+        peerId: peer.peerId,
+        reason
+      })
+      return
+    }
+
+    const remotePeerId = peer.peerId
+    this.#enqueuePeerTask(remotePeerId, async () => {
+      let current = this.peers.get(remotePeerId)
+      if (this.destroyed || !current) return
+      const sharedRoom = this.#getSharedRooms(remotePeerId)[0]
+      if (!sharedRoom) return
+
+      if (!this.#hasOpenSignalingRelay()) {
+        current.pendingIceRestart = true
+        return
+      }
+
+      if (current.pc.signalingState === 'have-local-offer') {
+        try {
+          await current.pc.setLocalDescription({ type: 'rollback' })
+        } catch {
+          // Rollback failed or unsupported while wedged -> recreate PeerConnection
+        }
+      }
+
+      if (current.pc.signalingState !== 'stable') {
+        const meta = {
+          nostrPubkey: current.nostrPubkey,
+          nick: current.nick,
+          fingerprint: current.fingerprint,
+          pubkey: current.pubkey
+        }
+        this.logWire('ICE', `Recreating wedged PeerConnection (${current.pc.signalingState}) for ${this.getPeerDisplayHandle(remotePeerId, current.nick, current.fingerprint)}`, {
+          peerId: remotePeerId,
+          reason
+        })
+        this.#destroyPeer(remotePeerId, { preserveClaim: true })
+        current = this.#createPeerConnection(remotePeerId, meta)
+        return
+      }
+
+      if (typeof current.pc.restartIce === 'function') {
+        try {
+          current.pc.restartIce()
+        } catch {}
+      }
+      await this.#sendLocalOffer(current, sharedRoom, { iceRestart: true })
+    })
+  }
+
   async #handleRtcSignal (msg) {
+    if (this.destroyed) return
     const remotePeerId = msg.from
     if (!this.roomPeers.has(msg.room)) {
       this.roomPeers.set(msg.room, new Map())
@@ -1385,8 +2016,8 @@ export class PeerMesh extends EventTarget {
       roomMap.set(remotePeerId, {
         peerId: remotePeerId,
         nostrPubkey: msg.nostrPubkey || '',
-        nick: msg.nick || 'anon',
-        fingerprint: msg.fingerprint || '0000',
+        nick: String(msg.nick || 'anon').replace(/^[@~]+/, '').slice(0, 24) || 'anon',
+        fingerprint: String(msg.fingerprint || '0000').replace(/[^a-f0-9]/gi, '').slice(0, 16) || '0000',
         pubkey: msg.pubkey || '',
         claim: msg.claim || null,
         lastSeen: Date.now()
@@ -1395,82 +2026,154 @@ export class PeerMesh extends EventTarget {
       const existingMeta = roomMap.get(remotePeerId)
       existingMeta.lastSeen = Date.now()
       if (msg.nostrPubkey) existingMeta.nostrPubkey = msg.nostrPubkey
-      if (msg.pubkey) existingMeta.pubkey = msg.pubkey
+      if (msg.pubkey && !existingMeta.pubkey) existingMeta.pubkey = msg.pubkey
     }
 
     let peer = this.peers.get(remotePeerId)
-    if (!peer) {
-      const meta = roomMap.get(remotePeerId) || {}
-      peer = this.#createPeerConnection(remotePeerId, meta)
-    }
-
-    if (msg.nostrPubkey) peer.nostrPubkey = msg.nostrPubkey
-    if (msg.pubkey && !peer.pubkey) peer.pubkey = msg.pubkey
-    if (msg.claim && peer.pubkey) {
-      this.#verifyRemotePeerClaim(remotePeerId, peer.pubkey, msg.claim).catch(() => {})
-    }
-
-    const { pc } = peer
 
     if (msg.type === 'offer' || msg.type === 'answer') {
       const description = msg.data
-      if (!description || !description.type) return
+      if (!description || typeof description.type !== 'string' || typeof description.sdp !== 'string') return
+      if (description.type !== msg.type) return
+
+      if (description.type === 'answer') {
+        if (!peer || peer.pc.signalingState !== 'have-local-offer') {
+          return
+        }
+      }
+
+      const knownPubkey = peer?.pubkey || roomMap.get(remotePeerId)?.pubkey || null
+      const dtlsCheck = await verifyDtlsProof(msg.dtlsProof, {
+        expectedFrom: remotePeerId,
+        expectedTo: this.localPeerId,
+        expectedRoom: msg.room,
+        remoteSdp: description.sdp,
+        expectedPubkey: knownPubkey
+      })
+
+      if (this.destroyed) return
+
+      if (!dtlsCheck.valid) {
+        const handle = this.getPeerDisplayHandle(
+          remotePeerId,
+          peer?.nick || msg.nick || 'anon',
+          peer?.fingerprint || msg.fingerprint || '0000'
+        )
+        if (peer) {
+          peer.dtlsStatus = 'mismatch'
+          peer.dtlsError = dtlsCheck.error
+        }
+        this.logWire('SYS', `DTLS-BIND MITM ALERT (${handle}): ${dtlsCheck.error}`, {
+          peerId: remotePeerId,
+          dtlsStatus: 'mismatch'
+        })
+        this.emit('dtls-mitm-alert', {
+          room: msg.room,
+          peerId: remotePeerId,
+          handle,
+          error: dtlsCheck.error
+        })
+        this.#destroyPeer(remotePeerId)
+        for (const members of this.roomPeers.values()) {
+          members.delete(remotePeerId)
+        }
+        this.#refreshRoomCounts()
+        return
+      }
+
+      if (
+        peer &&
+        description.type === 'offer' &&
+        peer.establishedRemoteDtlsFp &&
+        peer.establishedRemoteDtlsFp !== dtlsCheck.dtlsFingerprint
+      ) {
+        const preservedMeta = {
+          nostrPubkey: msg.nostrPubkey || peer.nostrPubkey,
+          nick: msg.nick ? String(msg.nick).replace(/^[@~]+/, '').slice(0, 24) : peer.nick,
+          fingerprint: msg.fingerprint ? String(msg.fingerprint).slice(0, 16) : peer.fingerprint,
+          pubkey: peer.pubkey || dtlsCheck.pubkey
+        }
+        this.logWire('SDP', `Peer ${this.getPeerDisplayHandle(remotePeerId, preservedMeta.nick, preservedMeta.fingerprint)} rotated verified DTLS cert -> recreating PeerConnection`, {
+          peerId: remotePeerId
+        })
+        this.#destroyPeer(remotePeerId, { preserveClaim: true })
+        peer = this.#createPeerConnection(remotePeerId, preservedMeta, { incomingOfferPending: true })
+      } else if (!peer) {
+        const meta = roomMap.get(remotePeerId) || {}
+        peer = this.#createPeerConnection(remotePeerId, meta, {
+          incomingOfferPending: description.type === 'offer'
+        })
+      }
+
+      if (msg.nostrPubkey) peer.nostrPubkey = msg.nostrPubkey
+      if (msg.pubkey && !peer.pubkey) peer.pubkey = msg.pubkey
+      if (!peer.pubkey) peer.pubkey = dtlsCheck.pubkey
+      const metaEntry = roomMap.get(remotePeerId)
+      if (metaEntry && !metaEntry.pubkey) metaEntry.pubkey = peer.pubkey
+
+      if (msg.claim && peer.pubkey) {
+        this.#verifyRemotePeerClaim(remotePeerId, peer.pubkey, msg.claim).catch(() => {})
+      }
+
+      const { pc } = peer
 
       try {
+        if (description.type === 'answer' && pc.signalingState !== 'have-local-offer') {
+          return
+        }
+
         const readyForOffer = !peer.makingOffer &&
           (pc.signalingState === 'stable' || peer.isSettingRemoteAnswerPending)
         const offerCollision = description.type === 'offer' && !readyForOffer
 
         peer.ignoreOffer = !peer.polite && offerCollision
         if (peer.ignoreOffer) {
+          peer.incomingOfferPending = false
           this.logWire('SDP', `Glare ignored (impolite) from ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}`, {
             peerId: remotePeerId
           })
           return
         }
 
+        const prevEstablishedFp = peer.establishedRemoteDtlsFp
+        peer.remoteFingerprints = extractSdpFingerprints(description.sdp)
+        peer.establishedRemoteDtlsFp = dtlsCheck.dtlsFingerprint
+        peer.dtlsStatus = 'verified'
+        peer.dtlsError = null
+
         peer.isSettingRemoteAnswerPending = description.type === 'answer'
-        await pc.setRemoteDescription(description)
+        try {
+          await pc.setRemoteDescription(description)
+        } catch (sdpErr) {
+          peer.establishedRemoteDtlsFp = prevEstablishedFp
+          if (!prevEstablishedFp) {
+            peer.dtlsStatus = 'pending'
+          }
+          throw sdpErr
+        }
         peer.isSettingRemoteAnswerPending = false
 
-        const appliedRemoteSdp = pc.currentRemoteDescription?.sdp || pc.remoteDescription?.sdp || description.sdp
-        peer.remoteFingerprints = extractSdpFingerprints(appliedRemoteSdp)
+        this.#evictStalePeersForPubkey(peer.pubkey, remotePeerId)
 
-        const dtlsCheck = await verifyDtlsProof(msg.dtlsProof, {
-          expectedFrom: remotePeerId,
-          expectedTo: this.localPeerId,
-          expectedRoom: msg.room,
-          remoteSdp: appliedRemoteSdp,
-          expectedPubkey: peer.pubkey || null
+        this.logWire('SDP', `DTLS-BIND VERIFIED <- ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)} (${dtlsCheck.dtlsFingerprint.slice(0, 31)}...)`, {
+          peerId: remotePeerId,
+          dtlsStatus: 'verified'
         })
 
-        if (dtlsCheck.valid) {
-          peer.dtlsStatus = 'verified'
-          peer.dtlsError = null
-          if (!peer.pubkey) peer.pubkey = dtlsCheck.pubkey
-          this.logWire('SDP', `DTLS-BIND VERIFIED <- ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)} (${dtlsCheck.dtlsFingerprint.slice(0, 31)}...)`, {
-            peerId: remotePeerId,
-            dtlsStatus: 'verified'
-          })
-        } else {
-          peer.dtlsStatus = 'mismatch'
-          peer.dtlsError = dtlsCheck.error
-          this.logWire('SYS', `DTLS-BIND MITM ALERT (${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}): ${dtlsCheck.error}`, {
-            peerId: remotePeerId,
-            dtlsStatus: 'mismatch'
-          })
-          this.emit('dtls-mitm-alert', {
-            room: msg.room,
-            peerId: remotePeerId,
-            handle: this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint),
-            error: dtlsCheck.error
-          })
-        }
-
         if (description.type === 'offer') {
-          await pc.setLocalDescription()
-          peer.localFingerprints = extractSdpFingerprints(pc.localDescription?.sdp)
-          const localSha256 = extractSha256Fingerprint(pc.localDescription?.sdp)
+          if (pc.setLocalDescription.length > 0 && typeof pc.createAnswer === 'function') {
+            const answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+          } else {
+            await pc.setLocalDescription()
+          }
+          const localDesc = pc.localDescription
+          peer.hasCompletedInitialNegotiation = true
+          peer.incomingOfferPending = false
+          if (!localDesc || localDesc.type !== 'answer') return
+
+          peer.localFingerprints = extractSdpFingerprints(localDesc.sdp)
+          const localSha256 = extractSha256Fingerprint(localDesc.sdp)
           const dtlsProof = localSha256
             ? await signDtlsProof(this.identity, {
                 from: this.localPeerId,
@@ -1481,11 +2184,17 @@ export class PeerMesh extends EventTarget {
               })
             : null
 
+          if (this.destroyed || this.peers.get(remotePeerId) !== peer || peer.pc !== pc) {
+            return
+          }
+
           this.logWire('SDP', `TX answer -> ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)} (NIP-01 kind:24242)`, {
             peerId: remotePeerId,
             fingerprints: peer.localFingerprints
           })
           await this.signaling.publishRoomEphemeral(msg.room, {
+            msgId: randomHex(8),
+            ts: Date.now(),
             type: 'answer',
             room: msg.room,
             from: this.localPeerId,
@@ -1494,18 +2203,23 @@ export class PeerMesh extends EventTarget {
             nick: this.identity.nick,
             fingerprint: this.identity.fingerprint,
             claim: this.#buildClaimBundle(),
-            data: pc.localDescription,
+            data: { type: localDesc.type, sdp: localDesc.sdp },
             dtlsProof
           }, peer.nostrPubkey || null)
+        } else {
+          peer.hasCompletedInitialNegotiation = true
+          peer.incomingOfferPending = false
         }
         this.emit('peers-changed', { peerId: remotePeerId })
       } catch (err) {
         peer.isSettingRemoteAnswerPending = false
+        peer.incomingOfferPending = false
         this.logWire('SDP', `SDP apply failed (${peer.nick}#${peer.fingerprint}): ${err.message}`, {
           peerId: remotePeerId
         })
       }
     } else if (msg.type === 'ice') {
+      if (!peer) return
       const candidate = msg.data
       if (!candidate) return
       try {
@@ -1518,7 +2232,7 @@ export class PeerMesh extends EventTarget {
             protocol: parsed.protocol
           })
         }
-        await pc.addIceCandidate(candidate)
+        await peer.pc.addIceCandidate(candidate)
       } catch (err) {
         if (!peer.ignoreOffer) {
           this.logWire('ICE', `ICE add error (${peer.nick}#${peer.fingerprint}): ${err.message}`, {
@@ -1531,8 +2245,9 @@ export class PeerMesh extends EventTarget {
 
   async #initiateGossipForRoom (peer, room) {
     if (!peer.chatChannel || peer.chatChannel.readyState !== 'open') return
+    if (peer.dtlsStatus !== 'verified') return
     const cached = await loadRoomEnvelopes(room)
-    const ids = cached.map((env) => env.id)
+    const ids = cached.slice(-MAX_GOSSIP_IDS).map((env) => env.id)
     this.#sendRawChatJson(peer, {
       type: 'sync:have',
       ch: room,
@@ -1541,11 +2256,13 @@ export class PeerMesh extends EventTarget {
   }
 
   async #handleGossipPacket (peer, packet) {
+    if (peer.dtlsStatus !== 'verified') return
     const room = packet.ch
     if (typeof room !== 'string' || !this.joinedRooms.has(room)) return
 
     if (packet.type === 'sync:have' && Array.isArray(packet.ids)) {
-      const remoteSet = new Set(packet.ids.filter((id) => typeof id === 'string'))
+      const boundedIds = packet.ids.slice(0, MAX_GOSSIP_IDS)
+      const remoteSet = new Set(boundedIds.filter((id) => typeof id === 'string'))
       const localEnvelopes = await loadRoomEnvelopes(room)
       const missingForRemote = localEnvelopes.filter((env) => !remoteSet.has(env.id))
 
@@ -1566,35 +2283,35 @@ export class PeerMesh extends EventTarget {
     }
 
     if (packet.type === 'sync:want' && Array.isArray(packet.ids)) {
-      const wantSet = new Set(packet.ids.filter((id) => typeof id === 'string'))
+      const boundedIds = packet.ids.slice(0, MAX_GOSSIP_IDS)
+      const wantSet = new Set(boundedIds.filter((id) => typeof id === 'string'))
       const localEnvelopes = await loadRoomEnvelopes(room)
       const requested = localEnvelopes.filter((env) => wantSet.has(env.id))
-      if (requested.length > 0) {
+      for (let i = 0; i < requested.length; i += GOSSIP_BATCH_SIZE) {
         this.#sendRawChatJson(peer, {
           type: 'sync:backfill',
           ch: room,
-          envelopes: requested
+          envelopes: requested.slice(i, i + GOSSIP_BATCH_SIZE)
         })
       }
       return
     }
 
     if (packet.type === 'sync:backfill' && Array.isArray(packet.envelopes)) {
-      if (!this.knownEnvelopeIdsByRoom.has(room)) {
-        this.knownEnvelopeIdsByRoom.set(room, new Set())
-      }
-      const knownIds = this.knownEnvelopeIdsByRoom.get(room)
+      const boundedEnvelopes = packet.envelopes.slice(0, MAX_GOSSIP_BACKFILL_BATCH)
       let accepted = 0
 
-      for (const env of packet.envelopes) {
+      for (const env of boundedEnvelopes) {
         if (!env || typeof env !== 'object' || typeof env.id !== 'string') continue
         if (env.kind !== 'msg' && env.kind !== 'me') continue
-        if (env.room !== room || knownIds.has(env.id)) continue
+        if (env.room !== room) continue
+        if (typeof env.body === 'string' && env.body.length > MAX_ENVELOPE_BODY_CHARS) continue
+        if (this.knownEnvelopeIdsByRoom.get(room)?.has(env.id)) continue
 
         const validSig = await verifyEnvelope(env)
         if (!validSig) continue
 
-        knownIds.add(env.id)
+        if (!this.#rememberKnownEnvelopeId(room, env.id)) continue
         await saveRoomEnvelope(room, env)
 
         let ghUser = null
@@ -1630,6 +2347,7 @@ export class PeerMesh extends EventTarget {
 
   #bindChatChannel (peer, dc) {
     dc.addEventListener('open', () => {
+      if (this.destroyed || peer.dtlsStatus !== 'verified') return
       this.logWire('SCTP', `ch0:chat OPEN (${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)}, id=0, ordered)`, {
         peerId: peer.peerId
       })
@@ -1663,6 +2381,8 @@ export class PeerMesh extends EventTarget {
     })
 
     dc.addEventListener('message', async (event) => {
+      if (this.destroyed || peer.dtlsStatus !== 'verified') return
+
       if (typeof event.data === 'string') {
         const byteLen = textEncoder.encode(event.data).byteLength
         peer.chatRxBytes += byteLen
@@ -1684,13 +2404,23 @@ export class PeerMesh extends EventTarget {
         peer.chatRxBytes += event.data.byteLength
         this.totals.chatRxBytes += event.data.byteLength
         this.emit('counters-updated', { totals: this.totals })
-        this.#handleBinaryFileChunk(peer, event.data)
+        await this.#handleBinaryFileChunk(peer, event.data)
+      } else if (ArrayBuffer.isView(event.data)) {
+        const slice = event.data.buffer.slice(
+          event.data.byteOffset,
+          event.data.byteOffset + event.data.byteLength
+        )
+        peer.chatRxBytes += slice.byteLength
+        this.totals.chatRxBytes += slice.byteLength
+        this.emit('counters-updated', { totals: this.totals })
+        await this.#handleBinaryFileChunk(peer, slice)
       }
     })
   }
 
   #bindTelemetryChannel (peer, dc) {
     dc.addEventListener('open', () => {
+      if (this.destroyed || peer.dtlsStatus !== 'verified') return
       this.logWire('SCTP', `ch1:telemetry OPEN (${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)}, id=1, unordered)`, {
         peerId: peer.peerId
       })
@@ -1707,6 +2437,7 @@ export class PeerMesh extends EventTarget {
     })
 
     dc.addEventListener('message', (event) => {
+      if (this.destroyed || peer.dtlsStatus !== 'verified') return
       if (typeof event.data !== 'string') return
       const byteLen = textEncoder.encode(event.data).byteLength
       peer.telemetryRxBytes += byteLen
@@ -1726,8 +2457,7 @@ export class PeerMesh extends EventTarget {
         peer.rttMs = Math.max(0, Math.round(performance.now() - msg.ts))
         this.emit('peers-changed', { peerId: peer.peerId })
       } else if (msg.t === 'typing' && typeof msg.room === 'string') {
-        const rawClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
-        const verifiedClaim = rawClaim && peer.dtlsStatus !== 'mismatch' ? rawClaim : null
+        const verifiedClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
         this.emit('peer-typing', {
           peerId: peer.peerId,
           nick: peer.nick,
@@ -1740,29 +2470,71 @@ export class PeerMesh extends EventTarget {
     })
   }
 
+  #abortIncomingTransfer (transferId, reason = '') {
+    const transfer = this.incomingFiles.get(transferId)
+    if (!transfer) return
+    if (transfer.inactivityTimer) {
+      clearTimeout(transfer.inactivityTimer)
+      transfer.inactivityTimer = null
+    }
+    this.incomingFiles.delete(transferId)
+    if (reason) {
+      this.logWire('SCTP', `Aborted incoming file ${transfer.name} (${reason})`, {
+        peerId: transfer.from,
+        transferId
+      })
+    }
+  }
+
+  #refreshTransferInactivityTimer (transfer) {
+    if (transfer.inactivityTimer) {
+      clearTimeout(transfer.inactivityTimer)
+    }
+    transfer.lastActivityAt = Date.now()
+    transfer.inactivityTimer = setTimeout(() => {
+      transfer.inactivityTimer = null
+      this.#abortIncomingTransfer(transfer.transferId, '60s inactivity timeout')
+    }, this.fileInactivityTimeoutMs)
+    transfer.inactivityTimer?.unref?.()
+  }
+
+  #pruneExpiredIncomingTransfers (nowMs = Date.now()) {
+    for (const [transferId, transfer] of [...this.incomingFiles.entries()]) {
+      if (nowMs - transfer.lastActivityAt > this.fileInactivityTimeoutMs) {
+        this.#abortIncomingTransfer(transferId, 'inactivity timeout')
+      }
+    }
+  }
+
+  #cleanupIncomingTransfersForPeer (peerId) {
+    for (const [transferId, transfer] of [...this.incomingFiles.entries()]) {
+      if (transfer.from === peerId) {
+        this.#abortIncomingTransfer(transferId)
+      }
+    }
+  }
+
   async #handleChatEnvelope (peer, env) {
+    if (peer.dtlsStatus !== 'verified') return
     if (!env || typeof env !== 'object' || typeof env.kind !== 'string') return
+    if (typeof env.body === 'string' && env.body.length > MAX_ENVELOPE_BODY_CHARS) return
+
     const verified = await verifyEnvelope(env)
-    const rawClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
-    const verifiedClaim = rawClaim && peer.dtlsStatus !== 'mismatch' ? rawClaim : null
+    if (!verified) return
+
+    const verifiedClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
 
     switch (env.kind) {
       case 'msg':
       case 'me': {
         const room = env.room
-        if (verified && room && this.joinedRooms.has(room)) {
-          if (!this.knownEnvelopeIdsByRoom.has(room)) {
-            this.knownEnvelopeIdsByRoom.set(room, new Set())
-          }
-          const known = this.knownEnvelopeIdsByRoom.get(room)
-          if (known.has(env.id)) return
-          known.add(env.id)
-          await saveRoomEnvelope(room, env)
-        }
+        if (!room || !this.joinedRooms.has(room)) return
+        if (!this.#rememberKnownEnvelopeId(room, env.id)) return
+        await saveRoomEnvelope(room, env)
 
         const isDirectAuthor = !env.pubkey || !peer.pubkey || env.pubkey === peer.pubkey
         let ghUser = isDirectAuthor ? (verifiedClaim?.ghUser || null) : null
-        if (!ghUser && verified && env.meta?.claim && peer.dtlsStatus !== 'mismatch') {
+        if (!ghUser && env.meta?.claim) {
           const verifiedEnvClaim = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
           if (verifiedEnvClaim) ghUser = verifiedEnvClaim.ghUser
         }
@@ -1779,14 +2551,14 @@ export class PeerMesh extends EventTarget {
           body: typeof env.body === 'string' ? env.body : '',
           pubkey: env.pubkey || '',
           meta: env.meta || null,
-          verified
+          verified: true
         })
         break
       }
 
       case 'dm': {
         let ghUser = verifiedClaim?.ghUser || null
-        if (!ghUser && verified && env.meta?.claim && peer.dtlsStatus !== 'mismatch') {
+        if (!ghUser && env.meta?.claim) {
           const verifiedEnvClaim = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
           if (verifiedEnvClaim) ghUser = verifiedEnvClaim.ghUser
         }
@@ -1799,7 +2571,7 @@ export class PeerMesh extends EventTarget {
           ghUser,
           ts: env.ts || Date.now(),
           body: typeof env.body === 'string' ? env.body : '',
-          verified
+          verified: true
         })
         break
       }
@@ -1820,7 +2592,7 @@ export class PeerMesh extends EventTarget {
       }
 
       case 'claim': {
-        if (verified && env.meta && env.pubkey) {
+        if (env.meta && env.pubkey) {
           const verifiedResult = await this.#verifyRemotePeerClaim(peer.peerId, env.pubkey, env.meta)
           if (verifiedResult) {
             this.emit('peer-claimed', {
@@ -1836,11 +2608,11 @@ export class PeerMesh extends EventTarget {
       }
 
       case 'unclaim': {
-        if (verified) {
-          this.verifiedClaimsByPeerId.delete(peer.peerId)
-          peer.verifiedClaim = null
-          this.emit('peers-changed', { peerId: peer.peerId })
-        }
+        this.verifiedClaimsByPeerId.delete(peer.peerId)
+        if (env.pubkey) this.verifiedClaimsByPubkey.delete(env.pubkey)
+        if (peer.pubkey) this.verifiedClaimsByPubkey.delete(peer.pubkey)
+        peer.verifiedClaim = null
+        this.emit('peers-changed', { peerId: peer.peerId })
         break
       }
 
@@ -1887,7 +2659,7 @@ export class PeerMesh extends EventTarget {
           dtlsStatus: peer.dtlsStatus,
           rttMs: peer.rttMs,
           selectedCandidateType: peer.selectedCandidateType,
-          verified
+          verified: true
         })
         break
       }
@@ -1895,44 +2667,73 @@ export class PeerMesh extends EventTarget {
       case 'file-meta': {
         const meta = env.meta
         if (!meta || typeof meta.transferId !== 'string') return
-        if (typeof meta.size !== 'number' || meta.size <= 0 || meta.size > MAX_FILE_BYTES) return
+        const transferId = meta.transferId.trim().toLowerCase()
+        if (!/^[0-9a-f]{32}$/.test(transferId)) return
+        if (this.incomingFiles.has(transferId)) return
+        if (typeof meta.size !== 'number' || !Number.isInteger(meta.size) || meta.size <= 0 || meta.size > MAX_FILE_BYTES) {
+          return
+        }
         const expectedChunks = Math.ceil(meta.size / CHUNK_SIZE)
         if (meta.totalChunks !== expectedChunks) return
 
-        this.incomingFiles.set(meta.transferId, {
-          transferId: meta.transferId,
+        this.#pruneExpiredIncomingTransfers()
+
+        let activeForPeer = 0
+        for (const existing of this.incomingFiles.values()) {
+          if (existing.from === peer.peerId) {
+            activeForPeer += 1
+          }
+        }
+        if (activeForPeer >= MAX_ACTIVE_TRANSFERS_PER_PEER || this.incomingFiles.size >= MAX_ACTIVE_TRANSFERS_GLOBAL) {
+          this.logWire('SCTP', `Rejected file-meta ${String(meta.name || 'file.bin').slice(0, 64)} (transfer cap reached)`, {
+            peerId: peer.peerId,
+            transferId
+          })
+          return
+        }
+
+        const safeName = String(meta.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128) || 'file.bin'
+        const safeMime = sanitizeFileMime(meta.mime)
+
+        const transfer = {
+          transferId,
           room: env.room,
           from: peer.peerId,
           nick: env.nick || peer.nick,
           fingerprint: env.fingerprint || peer.fingerprint,
           ghUser: verifiedClaim?.ghUser || null,
-          name: String(meta.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128),
+          name: safeName,
           size: meta.size,
-          mime: typeof meta.mime === 'string' ? meta.mime : 'application/octet-stream',
+          mime: safeMime,
           sha256: typeof meta.sha256 === 'string' ? meta.sha256 : null,
           totalChunks: meta.totalChunks,
           receivedChunks: 0,
           receivedBytes: 0,
           chunks: new Array(meta.totalChunks),
-          verified,
-          ts: env.ts || Date.now()
-        })
+          verified: true,
+          ts: env.ts || Date.now(),
+          lastActivityAt: Date.now(),
+          inactivityTimer: null
+        }
 
-        this.logWire('SCTP', `RX file-meta ${meta.name} (${meta.size} B, ${meta.totalChunks} chunks)`, {
+        this.#refreshTransferInactivityTimer(transfer)
+        this.incomingFiles.set(transferId, transfer)
+
+        this.logWire('SCTP', `RX file-meta ${safeName} (${meta.size} B, ${meta.totalChunks} chunks)`, {
           peerId: peer.peerId
         })
 
         this.emit('file-progress', {
-          transferId: meta.transferId,
+          transferId,
           room: env.room,
           direction: 'rx',
           nick: env.nick || peer.nick,
           fingerprint: env.fingerprint || peer.fingerprint,
           ghUser: verifiedClaim?.ghUser || null,
-          name: String(meta.name || 'file.bin'),
+          name: safeName,
           size: meta.size,
           transferred: 0,
-          verified
+          verified: true
         })
         break
       }
@@ -1943,15 +2744,46 @@ export class PeerMesh extends EventTarget {
   }
 
   async #handleBinaryFileChunk (peer, arrayBuffer) {
+    if (peer.dtlsStatus !== 'verified') return
     const chunk = unpackFileChunk(arrayBuffer)
     if (!chunk) return
     const transfer = this.incomingFiles.get(chunk.transferId)
     if (!transfer || transfer.from !== peer.peerId) return
-    if (chunk.chunkIndex >= transfer.totalChunks || transfer.chunks[chunk.chunkIndex]) return
+
+    if (Date.now() - transfer.lastActivityAt > this.fileInactivityTimeoutMs) {
+      this.#abortIncomingTransfer(transfer.transferId, 'inactivity timeout')
+      return
+    }
+
+    if (
+      chunk.totalChunks !== transfer.totalChunks ||
+      chunk.chunkIndex >= transfer.totalChunks ||
+      transfer.chunks[chunk.chunkIndex]
+    ) {
+      return
+    }
+
+    const payloadLen = chunk.payload.byteLength
+    if (payloadLen === 0 || payloadLen > CHUNK_SIZE) {
+      this.#abortIncomingTransfer(transfer.transferId, 'chunk exceeds CHUNK_SIZE')
+      return
+    }
+
+    if (transfer.receivedBytes + payloadLen > transfer.size) {
+      this.#abortIncomingTransfer(transfer.transferId, 'received bytes exceed declared size')
+      return
+    }
+
+    const isLastRemainingChunk = transfer.receivedChunks + 1 === transfer.totalChunks
+    if (isLastRemainingChunk && transfer.receivedBytes + payloadLen !== transfer.size) {
+      this.#abortIncomingTransfer(transfer.transferId, 'final byte count mismatch')
+      return
+    }
 
     transfer.chunks[chunk.chunkIndex] = new Uint8Array(chunk.payload)
     transfer.receivedChunks += 1
-    transfer.receivedBytes += chunk.payload.byteLength
+    transfer.receivedBytes += payloadLen
+    this.#refreshTransferInactivityTimer(transfer)
 
     this.emit('file-progress', {
       transferId: transfer.transferId,
@@ -1967,8 +2799,14 @@ export class PeerMesh extends EventTarget {
     })
 
     if (transfer.receivedChunks === transfer.totalChunks) {
+      if (transfer.inactivityTimer) {
+        clearTimeout(transfer.inactivityTimer)
+        transfer.inactivityTimer = null
+      }
       this.incomingFiles.delete(transfer.transferId)
-      const blob = new Blob(transfer.chunks, { type: transfer.mime })
+
+      const safeMime = sanitizeFileMime(transfer.mime)
+      const blob = new Blob(transfer.chunks, { type: safeMime })
 
       let hashVerified = transfer.verified
       let computedSha256 = null
@@ -1996,7 +2834,7 @@ export class PeerMesh extends EventTarget {
         ghUser: transfer.ghUser,
         name: transfer.name,
         size: transfer.size,
-        mime: transfer.mime,
+        mime: safeMime,
         sha256: computedSha256,
         blob,
         verified: hashVerified,
@@ -2006,6 +2844,7 @@ export class PeerMesh extends EventTarget {
   }
 
   #sendRawChatJson (peer, obj) {
+    if (peer.dtlsStatus !== 'verified') return false
     const dc = peer.chatChannel
     if (!dc || dc.readyState !== 'open') return false
     const encoded = JSON.stringify(obj)
@@ -2022,6 +2861,7 @@ export class PeerMesh extends EventTarget {
   }
 
   #sendTelemetry (peer, payload) {
+    if (peer.dtlsStatus !== 'verified') return false
     const dc = peer.telemetryChannel
     if (!dc || dc.readyState !== 'open') return false
     const encoded = JSON.stringify(payload)
@@ -2034,6 +2874,7 @@ export class PeerMesh extends EventTarget {
   }
 
   #sendPingToPeer (peer) {
+    if (peer.dtlsStatus !== 'verified') return
     if (!peer.telemetryChannel || peer.telemetryChannel.readyState !== 'open') return
     peer.pingSeq += 1
     this.#sendTelemetry(peer, {
@@ -2051,7 +2892,7 @@ export class PeerMesh extends EventTarget {
 
   async #pollRtcStats () {
     for (const peer of this.peers.values()) {
-      if (peer.pc.connectionState === 'closed') continue
+      if (peer.pc.connectionState === 'closed' || typeof peer.pc.getStats !== 'function') continue
       try {
         const stats = await peer.pc.getStats()
         const localCandidates = new Map()
@@ -2089,6 +2930,7 @@ export class PeerMesh extends EventTarget {
   }
 
   async sendRoomMessage (room, body, kind = 'msg') {
+    const safeBody = String(body ?? '').slice(0, MAX_ENVELOPE_BODY_CHARS)
     const claimBundle = this.#buildClaimBundle()
     const envelope = await signEnvelope(this.identity, {
       id: randomHex(8),
@@ -2098,14 +2940,11 @@ export class PeerMesh extends EventTarget {
       nick: this.identity.nick,
       fingerprint: this.identity.fingerprint,
       ts: Date.now(),
-      body,
+      body: safeBody,
       meta: claimBundle ? { claim: claimBundle } : null
     })
 
-    if (!this.knownEnvelopeIdsByRoom.has(room)) {
-      this.knownEnvelopeIdsByRoom.set(room, new Set())
-    }
-    this.knownEnvelopeIdsByRoom.get(room).add(envelope.id)
+    this.#rememberKnownEnvelopeId(room, envelope.id)
     await saveRoomEnvelope(room, envelope)
 
     let delivered = 0
@@ -2133,6 +2972,7 @@ export class PeerMesh extends EventTarget {
       return { delivered: 0, targetHandle: null }
     }
     const target = matches[0]
+    const safeBody = String(body ?? '').slice(0, MAX_ENVELOPE_BODY_CHARS)
     const claimBundle = this.#buildClaimBundle()
     const envelope = await signEnvelope(this.identity, {
       id: randomHex(8),
@@ -2142,7 +2982,7 @@ export class PeerMesh extends EventTarget {
       nick: this.identity.nick,
       fingerprint: this.identity.fingerprint,
       ts: Date.now(),
-      body,
+      body: safeBody,
       meta: claimBundle ? { claim: claimBundle } : null
     })
     const ok = this.#sendChatEnvelope(target, envelope)
@@ -2200,7 +3040,7 @@ export class PeerMesh extends EventTarget {
       nick: this.identity.nick,
       fingerprint: this.identity.fingerprint,
       ts: Date.now(),
-      body: targetQuery
+      body: String(targetQuery || '').slice(0, 128)
     })
 
     for (const peer of matches) {
@@ -2242,7 +3082,7 @@ export class PeerMesh extends EventTarget {
       for (const peerId of roomMembers.keys()) {
         if (peerId === this.localPeerId) continue
         const peer = this.peers.get(peerId)
-        if (peer && peer.chatChannel && peer.chatChannel.readyState === 'open') {
+        if (peer && peer.dtlsStatus === 'verified' && peer.chatChannel && peer.chatChannel.readyState === 'open') {
           targets.push(peer)
         }
       }
@@ -2253,8 +3093,8 @@ export class PeerMesh extends EventTarget {
 
     const transferId = randomHex(16)
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE)
-    const safeName = String(file.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128)
-    const mime = file.type || 'application/octet-stream'
+    const safeName = String(file.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128) || 'file.bin'
+    const safeMime = sanitizeFileMime(file.type)
 
     const metaEnv = await signEnvelope(this.identity, {
       id: randomHex(8),
@@ -2269,7 +3109,7 @@ export class PeerMesh extends EventTarget {
         transferId,
         name: safeName,
         size: file.size,
-        mime,
+        mime: safeMime,
         sha256: hashed.sha256,
         totalChunks
       }
@@ -2308,11 +3148,11 @@ export class PeerMesh extends EventTarget {
 
       for (const peer of targets) {
         const dc = peer.chatChannel
-        if (!dc || dc.readyState !== 'open') continue
+        if (!dc || dc.readyState !== 'open' || peer.dtlsStatus !== 'verified') continue
         if (dc.bufferedAmount > BUFFER_HIGH_WATER) {
           await waitForBufferLow(dc)
         }
-        if (dc.readyState === 'open') {
+        if (dc.readyState === 'open' && peer.dtlsStatus === 'verified') {
           dc.send(packet)
           peer.chatTxBytes += packet.byteLength
           this.totals.chatTxBytes += packet.byteLength
@@ -2345,9 +3185,9 @@ export class PeerMesh extends EventTarget {
       ghUser: this.delegation?.ghUser || null,
       name: safeName,
       size: file.size,
-      mime,
+      mime: safeMime,
       sha256: hashed.sha256,
-      blob: new Blob([bytes], { type: mime }),
+      blob: new Blob([bytes], { type: safeMime }),
       peerCount: targets.length,
       verified: true,
       ts: Date.now()
@@ -2356,11 +3196,19 @@ export class PeerMesh extends EventTarget {
     return { transferId, deliveredPeers: targets.length, sha256: hashed.sha256 }
   }
 
-  #destroyPeer (peerId) {
+  #destroyPeer (peerId, options = {}) {
     const peer = this.peers.get(peerId)
+    this.#cleanupIncomingTransfersForPeer(peerId)
     if (!peer) return
+    if (peer.disconnectedTimer) {
+      clearTimeout(peer.disconnectedTimer)
+      peer.disconnectedTimer = null
+    }
     this.peers.delete(peerId)
-    this.verifiedClaimsByPeerId.delete(peerId)
+    if (!options.preserveClaim) {
+      this.verifiedClaimsByPeerId.delete(peerId)
+      this.claimCheckInFlight.delete(peerId)
+    }
     try { peer.chatChannel?.close() } catch {}
     try { peer.telemetryChannel?.close() } catch {}
     try { peer.pc?.close() } catch {}
@@ -2370,13 +3218,25 @@ export class PeerMesh extends EventTarget {
 
   destroy () {
     this.destroyed = true
-    clearInterval(this.pingTimer)
-    clearInterval(this.statsTimer)
-    clearInterval(this.presenceTimer)
-    if (typeof window !== 'undefined' && this._onPageHide) {
-      window.removeEventListener('pagehide', this._onPageHide)
+    if (this.pingTimer) clearInterval(this.pingTimer)
+    if (this.statsTimer) clearInterval(this.statsTimer)
+    if (this.presenceTimer) clearInterval(this.presenceTimer)
+    if (this._relayOpenAnnounceTimer) {
+      clearTimeout(this._relayOpenAnnounceTimer)
+      this._relayOpenAnnounceTimer = null
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      if (this._onPageHide) window.removeEventListener('pagehide', this._onPageHide)
+      if (this._onWindowOnline) window.removeEventListener('online', this._onWindowOnline)
+      if (this._onWindowOffline) window.removeEventListener('offline', this._onWindowOffline)
+    }
+    if (this._netConn && typeof this._netConn.removeEventListener === 'function' && this._onNetConnChange) {
+      this._netConn.removeEventListener('change', this._onNetConnChange)
     }
     try { this.tabChannel?.close() } catch {}
+    for (const transferId of [...this.incomingFiles.keys()]) {
+      this.#abortIncomingTransfer(transferId)
+    }
     for (const peerId of [...this.peers.keys()]) {
       this.#destroyPeer(peerId)
     }

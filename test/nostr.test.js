@@ -11,7 +11,16 @@ import {
   saveRoomEnvelope
 } from '../public/js/history.js'
 import {
+  CHUNK_SIZE,
+  DEFAULT_ICE_SERVERS,
+  MAX_ACTIVE_TRANSFERS_GLOBAL,
+  MAX_ENVELOPE_BODY_CHARS,
+  PeerMesh,
+  extractSha256Fingerprint,
   loadOrCreateIdentity,
+  packFileChunk,
+  resolveIceServers,
+  sanitizeFileMime,
   signDtlsProof,
   signEnvelope,
   verifyDtlsProof,
@@ -29,6 +38,7 @@ import {
   FALLBACK_RELAYS,
   NOSTR_PRESENCE_KIND,
   NOSTR_SIGNAL_KIND,
+  computeReconnectBackoffMs,
   decryptRoomSignal,
   encryptRoomSignal,
   getRoomTopicTag,
@@ -315,6 +325,21 @@ describe('Runtime-agnostic lib/nostr.js NIP-01 / NIP-11 relay engine', () => {
     }, aliceSk)
     relay.handleMessage(clientA, JSON.stringify(['EVENT', ephAfterClose]))
     assert.equal(clientB.drain().length, 0)
+    clientA.drain()
+
+    // Reject events exceeding 128 tags limit
+    const tooManyTags = finalizeNostrEvent({
+      kind: NOSTR_SIGNAL_KIND,
+      created_at: 1767190040,
+      tags: Array.from({ length: 129 }, (_, idx) => ['t', `tag-${idx}`]),
+      content: 'tag-flood'
+    }, aliceSk)
+    relay.handleMessage(clientA, JSON.stringify(['EVENT', tooManyTags]))
+    const tagFloodRes = clientA.drain()
+    assert.equal(tagFloodRes.length, 1)
+    assert.equal(tagFloodRes[0][0], 'OK')
+    assert.equal(tagFloodRes[0][2], false)
+    assert.match(tagFloodRes[0][3], /tags exceed relay limit/)
 
     // Advance clock past presence TTL -> replaceable presence expires from memory
     clockMs += 65000
@@ -542,16 +567,56 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     assert.equal(previewHost[0].enabled, true)
   })
 
-  it('serves NIP-11 JSON, monochrome status, and survives WebSocket Hibernation cycles in NostrRelayDurableObject', async () => {
+  it('serves stateless NIP-11/health/426 without waking the DO, rate-limits sockets, persists REQ/CLOSE attachments selectively, and restores kind:30242 presence from SQLite across hibernation', async () => {
     const activeSockets = new Set()
+    let clockMs = 1767190000 * 1000
+    let autoResponsePair = null
+
+    // Lightweight in-memory mock for Cloudflare ctx.storage.sql
+    const sqlRows = new Map()
+    const mockSql = {
+      exec (query, ...params) {
+        const normalized = query.replace(/\s+/g, ' ').trim().toUpperCase()
+        if (normalized.startsWith('CREATE TABLE')) {
+          return []
+        }
+        if (normalized.startsWith('DELETE FROM REPLACEABLE_PRESENCE WHERE EXPIRES_AT <=')) {
+          const cutoff = params[0]
+          for (const [k, row] of sqlRows.entries()) {
+            if (row.expires_at <= cutoff) sqlRows.delete(k)
+          }
+          return []
+        }
+        if (normalized.startsWith('INSERT OR REPLACE INTO REPLACEABLE_PRESENCE')) {
+          const [storeKey, eventJson, storedAt, expiresAt] = params
+          sqlRows.set(storeKey, {
+            store_key: storeKey,
+            event_json: eventJson,
+            stored_at: storedAt,
+            expires_at: expiresAt
+          })
+          return []
+        }
+        if (normalized.startsWith('SELECT STORE_KEY, EVENT_JSON, STORED_AT, EXPIRES_AT FROM REPLACEABLE_PRESENCE')) {
+          const [nowParam, limitParam] = params
+          return [...sqlRows.values()]
+            .filter((r) => r.expires_at > nowParam)
+            .sort((a, b) => a.stored_at - b.stored_at)
+            .slice(0, limitParam)
+        }
+        return []
+      }
+    }
 
     function createHibernatableMockWs () {
       let attachment = null
+      let serializeCalls = 0
       const sent = []
       let closedCode = null
       return {
         sent,
         get closedCode () { return closedCode },
+        get serializeCalls () { return serializeCalls },
         send (str) {
           sent.push(JSON.parse(str))
         },
@@ -560,6 +625,7 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
           activeSockets.delete(this)
         },
         serializeAttachment (val) {
+          serializeCalls += 1
           attachment = JSON.parse(JSON.stringify(val))
         },
         deserializeAttachment () {
@@ -574,23 +640,55 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     }
 
     const ctx = {
+      storage: { sql: mockSql },
       acceptWebSocket (ws) {
         activeSockets.add(ws)
       },
       getWebSockets () {
         return [...activeSockets]
+      },
+      setWebSocketAutoResponse (pair) {
+        autoResponsePair = pair
       }
     }
 
-    let doInstance = new NostrRelayDurableObject(ctx, { RELAY_NAME: 'nostr.codin.gg' })
+    class MockRequestResponsePair {
+      constructor (request, response) {
+        this.request = request
+        this.response = response
+      }
+    }
+
+    let doWakeCount = 0
+    const baseDoEnv = {
+      RELAY_NAME: 'nostr.codin.gg',
+      PRESENCE_TTL_MS: 60000,
+      RATE_LIMIT_PER_SEC: 20,
+      RATE_LIMIT_BURST: 5,
+      __nowFn: () => clockMs,
+      __WebSocketRequestResponsePair: MockRequestResponsePair
+    }
+
+    let doInstance = null
     const env = {
+      ...baseDoEnv,
       NOSTR_RELAY: {
         idFromName (name) { return name },
-        get () { return doInstance }
+        get () {
+          doWakeCount += 1
+          if (!doInstance) {
+            doInstance = new NostrRelayDurableObject(ctx, baseDoEnv)
+          }
+          return doInstance
+        }
       }
     }
 
-    // 1. NIP-11 metadata response with CORS headers
+    // 1. Stateless outer-Worker responses MUST NOT wake the Durable Object
+    const healthRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/api/health'), env)
+    assert.equal(healthRes.status, 200)
+    assert.equal(await healthRes.text(), 'ok')
+
     const nip11Res = await nostrWorker.fetch(new Request('https://nostr.codin.gg/', {
       headers: { Accept: 'application/nostr+json' }
     }), env)
@@ -600,37 +698,63 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     assert.equal(nip11Body.name, 'nostr.codin.gg')
     assert.deepEqual(nip11Body.supported_nips, [1, 11, 16, 33])
 
-    // 2. Monochrome status responses (plain text & HTML)
-    const txtRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/'), env)
-    assert.equal(txtRes.status, 200)
-    assert.match(await txtRes.text(), /status: online/)
+    const nip11PathRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/api/nip11'), env)
+    assert.equal(nip11PathRes.status, 200)
+    assert.deepEqual(await nip11PathRes.json(), nip11Body)
 
-    const htmlRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/', {
+    // Non-WebSocket HTTP requests return 426 Upgrade Required directly at the outer edge
+    const plainHttpRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/'), env)
+    assert.equal(plainHttpRes.status, 426)
+    assert.equal(plainHttpRes.headers.get('upgrade'), 'websocket')
+
+    const scannerRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/.env', {
       headers: { Accept: 'text/html' }
     }), env)
-    assert.equal(htmlRes.status, 200)
-    assert.match(await htmlRes.text(), /hibernatable durable object/)
+    assert.equal(scannerRes.status, 426)
+    assert.equal(doWakeCount, 0)
 
-    // 3. Accept two sockets, subscribe wsBob, then simulate DO hibernation & wake-up!
+    // 2. Wake DO for WebSocket traffic and verify auto-PING/PONG registration
+    doInstance = new NostrRelayDurableObject(ctx, baseDoEnv)
+    assert.equal(autoResponsePair?.request, '["PING"]')
+    assert.equal(autoResponsePair?.response, '["PONG"]')
+
     const wsAlice = createHibernatableMockWs()
     const wsBob = createHibernatableMockWs()
     doInstance.acceptSocket(wsAlice)
     doInstance.acceptSocket(wsBob)
+    assert.equal(wsAlice.serializeCalls, 0)
+    assert.equal(wsBob.serializeCalls, 0)
 
     const topic = getRoomTopicTag('#lobby')
     await doInstance.webSocketMessage(wsBob, JSON.stringify([
       'REQ',
       'sub-hib',
-      { kinds: [NOSTR_SIGNAL_KIND], '#t': [topic] }
+      { kinds: [NOSTR_SIGNAL_KIND, NOSTR_PRESENCE_KIND], '#t': [topic] }
     ]))
     assert.deepEqual(wsBob.drain(), [['EOSE', 'sub-hib']])
+    assert.equal(wsBob.serializeCalls, 1)
 
-    // Simulate Cloudflare evicting the Durable Object from memory and waking a fresh instance
-    doInstance = new NostrRelayDurableObject(ctx, { RELAY_NAME: 'nostr.codin.gg' })
-
+    // Alice publishes replaceable kind: 30242 presence -> stored in SQLite, ZERO serializeAttachment calls on EVENT
     const aliceSk = generateSecretKey()
+    const presenceEv = finalizeNostrEvent({
+      kind: NOSTR_PRESENCE_KIND,
+      created_at: Math.floor(clockMs / 1000),
+      tags: [['d', 'p_alice:#lobby'], ['t', topic]],
+      content: 'encrypted-presence-v1'
+    }, aliceSk)
+    await doInstance.webSocketMessage(wsAlice, JSON.stringify(['EVENT', presenceEv]))
+    assert.deepEqual(wsAlice.drain(), [['OK', presenceEv.id, true, '']])
+    assert.deepEqual(wsBob.drain(), [['EVENT', 'sub-hib', presenceEv]])
+    assert.equal(wsAlice.serializeCalls, 0)
+    assert.equal(wsBob.serializeCalls, 1)
+    assert.equal(sqlRows.size, 1)
+
+    // 3. Simulate Cloudflare evicting the Durable Object from memory and waking a fresh instance
+    doInstance = new NostrRelayDurableObject(ctx, baseDoEnv)
+
     const ephEv = finalizeNostrEvent({
       kind: NOSTR_SIGNAL_KIND,
+      created_at: Math.floor(clockMs / 1000) + 1,
       tags: [['t', topic]],
       content: 'post-hibernation-offer'
     }, aliceSk)
@@ -639,7 +763,478 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     assert.deepEqual(wsAlice.drain(), [['OK', ephEv.id, true, '']])
     assert.deepEqual(wsBob.drain(), [['EVENT', 'sub-hib', ephEv]])
 
+    // Latecomer wsCarol connects AFTER hibernation and discovers Alice's kind:30242 presence restored from SQLite
+    const wsCarol = createHibernatableMockWs()
+    doInstance.acceptSocket(wsCarol)
+    await doInstance.webSocketMessage(wsCarol, JSON.stringify([
+      'REQ',
+      'sub-carol',
+      { kinds: [NOSTR_PRESENCE_KIND], '#t': [topic] }
+    ]))
+    assert.deepEqual(wsCarol.drain(), [
+      ['EVENT', 'sub-carol', presenceEv],
+      ['EOSE', 'sub-carol']
+    ])
+
+    // 4. Token-bucket rate limit (burst = 5) blocks rapid message flood
+    const wsFlood = createHibernatableMockWs()
+    doInstance.acceptSocket(wsFlood)
+    for (let i = 0; i < 7; i++) {
+      await doInstance.webSocketMessage(wsFlood, JSON.stringify(['CLOSE', `s-${i}`]))
+    }
+    const floodNotices = wsFlood.drain()
+    assert.ok(floodNotices.some((m) => m[0] === 'NOTICE' && /rate-limited/i.test(m[1])))
+
+    // 5. Advance clock past TTL -> hibernation wake prunes expired SQLite presence rows
+    clockMs += 65000
+    doInstance = new NostrRelayDurableObject(ctx, baseDoEnv)
+    assert.equal(sqlRows.size, 0)
+
     await doInstance.webSocketClose(wsBob, 1000, 'Normal Closure', true)
     assert.equal(wsBob.closedCode, 1000)
+  })
+})
+
+describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MIME XSS, incomingFiles OOM, and PeerMesh state machine', () => {
+  it('rejects multi-fingerprint SDP injection and missing fingerprints while allowing normalized identical session/media sha-256 lines', async () => {
+    const alice = await loadOrCreateIdentity()
+    const legitFp = 'sha-256 11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00'
+    const attackerFp = 'sha-256 ff:ee:dd:cc:bb:aa:99:88:77:66:55:44:33:22:11:00:ff:ee:dd:cc:bb:aa:99:88:77:66:55:44:33:22:11:00'
+
+    const proof = await signDtlsProof(alice, {
+      from: 'p_alice',
+      to: 'p_bob',
+      room: '#webrtc',
+      dtlsFingerprint: legitFp
+    })
+
+    // Session + media level identical fingerprints (mixed case / extra space) -> valid
+    const matchingMultiSdp = [
+      'v=0',
+      'o=- 1 1 IN IP4 127.0.0.1',
+      `a=fingerprint:${legitFp.toUpperCase()}`,
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      `a=fingerprint:SHA-256   ${legitFp.slice('sha-256 '.length)}`,
+      ''
+    ].join('\r\n')
+    assert.equal(extractSha256Fingerprint(matchingMultiSdp), legitFp)
+    const okRes = await verifyDtlsProof(proof, {
+      expectedFrom: 'p_alice',
+      expectedTo: 'p_bob',
+      expectedRoom: '#webrtc',
+      remoteSdp: matchingMultiSdp,
+      expectedPubkey: alice.pubkey
+    })
+    assert.equal(okRes.valid, true)
+
+    // Session-level legit fingerprint + injected media-level attacker sha-256 fingerprint -> MUST REJECT
+    const injectedSha256Sdp = [
+      'v=0',
+      'o=- 1 1 IN IP4 127.0.0.1',
+      `a=fingerprint:${legitFp}`,
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      `a=fingerprint:${attackerFp}`,
+      ''
+    ].join('\r\n')
+    assert.equal(extractSha256Fingerprint(injectedSha256Sdp), null)
+    const injectedRes = await verifyDtlsProof(proof, {
+      expectedFrom: 'p_alice',
+      expectedTo: 'p_bob',
+      expectedRoom: '#webrtc',
+      remoteSdp: injectedSha256Sdp,
+      expectedPubkey: alice.pubkey
+    })
+    assert.equal(injectedRes.valid, false)
+    assert.match(injectedRes.error, /mismatch/i)
+
+    // Session-level legit sha-256 + injected media-level sha-512 -> MUST REJECT
+    const injectedSha512Sdp = [
+      'v=0',
+      `a=fingerprint:${legitFp}`,
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'a=fingerprint:sha-512 aa:bb:cc:dd',
+      ''
+    ].join('\r\n')
+    const sha512Res = await verifyDtlsProof(proof, {
+      expectedFrom: 'p_alice',
+      expectedTo: 'p_bob',
+      expectedRoom: '#webrtc',
+      remoteSdp: injectedSha512Sdp,
+      expectedPubkey: alice.pubkey
+    })
+    assert.equal(sha512Res.valid, false)
+
+    // Zero fingerprint lines -> MUST REJECT
+    const noFpRes = await verifyDtlsProof(proof, {
+      expectedFrom: 'p_alice',
+      expectedTo: 'p_bob',
+      expectedRoom: '#webrtc',
+      remoteSdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n',
+      expectedPubkey: alice.pubkey
+    })
+    assert.equal(noFpRes.valid, false)
+  })
+
+  it('sanitizes unsafe blob MIME types, caps envelope body at 32 KiB, and bounds backoff + ICE servers', async () => {
+    assert.equal(sanitizeFileMime('image/png'), 'image/png')
+    assert.equal(sanitizeFileMime('IMAGE/JPEG; charset=binary'), 'image/jpeg')
+    assert.equal(sanitizeFileMime('image/webp'), 'image/webp')
+    assert.equal(sanitizeFileMime('image/gif'), 'image/gif')
+
+    // XSS-capable or active document MIME types MUST be forced to application/octet-stream
+    assert.equal(sanitizeFileMime('text/html'), 'application/octet-stream')
+    assert.equal(sanitizeFileMime('text/html; charset=utf-8'), 'application/octet-stream')
+    assert.equal(sanitizeFileMime('image/svg+xml'), 'application/octet-stream')
+    assert.equal(sanitizeFileMime('text/javascript'), 'application/octet-stream')
+    assert.equal(sanitizeFileMime('application/xhtml+xml'), 'application/octet-stream')
+    assert.equal(sanitizeFileMime(null), 'application/octet-stream')
+
+    // Envelope body > 32768 chars is rejected by verifyEnvelope
+    const id = await loadOrCreateIdentity()
+    const validEnv = await signEnvelope(id, {
+      id: 'env_ok',
+      kind: 'msg',
+      room: '#lobby',
+      from: 'p_1',
+      nick: id.nick,
+      fingerprint: id.fingerprint,
+      ts: Date.now(),
+      body: 'x'.repeat(MAX_ENVELOPE_BODY_CHARS)
+    })
+    assert.equal(await verifyEnvelope(validEnv), true)
+    assert.equal(await verifyEnvelope({ ...validEnv, body: 'x'.repeat(MAX_ENVELOPE_BODY_CHARS + 1) }), false)
+
+    // Default STUN redundancy + custom TURN merge + exponential jittered backoff [1.5s..60s]
+    assert.equal(DEFAULT_ICE_SERVERS.length, 2)
+    const mergedIce = resolveIceServers([{ urls: 'turn:turn.codin.gg:3478', username: 'u', credential: 'p' }])
+    assert.equal(mergedIce.length, 3)
+    assert.equal(mergedIce[2].urls, 'turn:turn.codin.gg:3478')
+
+    assert.equal(computeReconnectBackoffMs(0, 0.5), 1500)
+    assert.ok(computeReconnectBackoffMs(20, 1) <= 60000)
+    assert.ok(computeReconnectBackoffMs(0, 0) >= 1500)
+  })
+
+  it('enforces PeerMesh incomingFiles OOM bounds, blob MIME sanitization, DTLS mismatch teardown, and tab-reload cert rotation', async () => {
+    class FakeSignaling extends EventTarget {
+      constructor (pubkey = 'a'.repeat(64)) {
+        super()
+        this.pubkey = pubkey
+        this.publishedEphemeral = []
+      }
+
+      hasOpenRelay () { return true }
+      getAggregateState () { return 'connected' }
+      getRelaySnapshots () { return [] }
+      connect () {}
+      subscribeRoom () {}
+      unsubscribeRoom () {}
+      rotateSessionKeys () {}
+      destroy () {}
+
+      async publishRoomPresence () { return true }
+
+      async publishRoomEphemeral (room, payload, targetPubkey) {
+        this.publishedEphemeral.push({ room, payload, targetPubkey })
+        return true
+      }
+    }
+
+    function createPairableFakeRtc () {
+      let certCounter = 0
+      return (pcConfig) => {
+        certCounter += 1
+        const hexByte = String(certCounter).padStart(2, '0')
+        const localFp = `sha-256 ${Array.from({ length: 32 }, () => hexByte).join(':')}`
+        const channels = new Map()
+        let closed = false
+
+        const pc = new EventTarget()
+        pc.iceServers = pcConfig.iceServers
+        pc.signalingState = 'stable'
+        pc.iceConnectionState = 'connected'
+        pc.connectionState = 'connected'
+        pc.localDescription = null
+        pc.remoteDescription = null
+        pc.currentRemoteDescription = null
+
+        pc.createDataChannel = (label, opts = {}) => {
+          const dc = new EventTarget()
+          dc.label = label
+          dc.id = opts.id ?? 0
+          dc.readyState = 'open'
+          dc.bufferedAmount = 0
+          dc.sent = []
+          dc.send = (data) => { dc.sent.push(data) }
+          dc.close = () => { dc.readyState = 'closed' }
+          channels.set(dc.id, dc)
+          return dc
+        }
+        pc.createOffer = async () => ({
+          type: 'offer',
+          sdp: `v=0\r\no=- ${certCounter} 1 IN IP4 127.0.0.1\r\na=fingerprint:${localFp}\r\n`
+        })
+        pc.createAnswer = async () => ({
+          type: 'answer',
+          sdp: `v=0\r\no=- ${certCounter} 2 IN IP4 127.0.0.1\r\na=fingerprint:${localFp}\r\n`
+        })
+        pc.setLocalDescription = async (desc) => {
+          if (closed) throw new Error('closed')
+          const type = desc?.type || (pc.signalingState === 'have-remote-offer' ? 'answer' : 'offer')
+          const sdp = desc?.sdp || `v=0\r\no=- ${certCounter} 1 IN IP4 127.0.0.1\r\na=fingerprint:${localFp}\r\n`
+          pc.localDescription = { type, sdp }
+          pc.signalingState = type === 'offer' ? 'have-local-offer' : 'stable'
+        }
+        pc.setRemoteDescription = async (desc) => {
+          if (closed) throw new Error('closed')
+          pc.remoteDescription = desc
+          if (desc.type === 'offer') {
+            pc.signalingState = 'have-remote-offer'
+          } else {
+            pc.currentRemoteDescription = desc
+            pc.signalingState = 'stable'
+          }
+        }
+        pc.addIceCandidate = async () => {}
+        pc.close = () => {
+          closed = true
+          pc.connectionState = 'closed'
+          pc.iceConnectionState = 'closed'
+        }
+        pc._channels = channels
+        pc._isClosed = () => closed
+        return pc
+      }
+    }
+
+    const bobId = await loadOrCreateIdentity()
+    const signaling = new FakeSignaling()
+    const mesh = new PeerMesh(bobId, {
+      peerId: 'p_bob_local',
+      signaling,
+      rtcFactory: createPairableFakeRtc(),
+      fileInactivityTimeoutMs: 80,
+      pingIntervalMs: 0,
+      statsIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+    mesh.joinRoom('#webrtc')
+
+    try {
+      // 1. Forged / MITM offer -> emits dtls-mitm-alert, destroys pc immediately, sends NO SDP answer
+      const mitmAlerts = []
+      mesh.addEventListener('dtls-mitm-alert', ({ detail }) => mitmAlerts.push(detail))
+
+      const malloryId = await loadOrCreateIdentity()
+      const malloryFp = 'sha-256 aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa'
+      const mitmSdp = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb\r\n'
+      const malloryProof = await signDtlsProof(malloryId, {
+        from: 'p_mallory',
+        to: 'p_bob_local',
+        room: '#webrtc',
+        dtlsFingerprint: malloryFp
+      })
+
+      signaling.dispatchEvent(new CustomEvent('signal', {
+        detail: {
+          room: '#webrtc',
+          nostrPubkey: 'b'.repeat(64),
+          payload: {
+            msgId: 'mitm_1',
+            type: 'offer',
+            room: '#webrtc',
+            from: 'p_mallory',
+            to: 'p_bob_local',
+            pubkey: malloryId.pubkey,
+            data: { type: 'offer', sdp: mitmSdp },
+            dtlsProof: malloryProof
+          }
+        }
+      }))
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      assert.equal(mitmAlerts.length, 1)
+      assert.equal(mesh.peers.has('p_mallory'), false)
+      assert.equal(signaling.publishedEphemeral.filter((m) => m.payload.to === 'p_mallory').length, 0)
+
+      // 2. Establish 5 verified peers and test tab-reload DTLS rotation on peer 0
+      const remotePeers = []
+      for (let i = 0; i < 5; i++) {
+        const rId = await loadOrCreateIdentity()
+        const peerId = `p_remote_${i}`
+        const hex = String(i + 10).padStart(2, '0')
+        const fp = `sha-256 ${Array.from({ length: 32 }, () => hex).join(':')}`
+        const sdp = `v=0\r\no=- ${i} 1 IN IP4 127.0.0.1\r\na=fingerprint:${fp}\r\n`
+        const proof = await signDtlsProof(rId, {
+          from: peerId,
+          to: 'p_bob_local',
+          room: '#webrtc',
+          dtlsFingerprint: fp
+        })
+        signaling.dispatchEvent(new CustomEvent('signal', {
+          detail: {
+            room: '#webrtc',
+            nostrPubkey: `${i}`.repeat(64).slice(0, 64),
+            payload: {
+              msgId: `offer_init_${i}`,
+              type: 'offer',
+              room: '#webrtc',
+              from: peerId,
+              to: 'p_bob_local',
+              pubkey: rId.pubkey,
+              nick: `peer${i}`,
+              fingerprint: rId.fingerprint,
+              data: { type: 'offer', sdp },
+              dtlsProof: proof
+            }
+          }
+        }))
+        remotePeers.push({ rId, peerId, fp })
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      assert.equal(mitmAlerts.length, 1)
+      assert.equal(mesh.peers.size, 5)
+
+      // Peer 0 reloads tab -> same sessionStorage peerId & Ed25519 key, rotated DTLS cert -> NO false MITM alert!
+      const oldPc0 = mesh.peers.get('p_remote_0').pc
+      const rotatedFp0 = 'sha-256 99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99:99'
+      const rotatedProof0 = await signDtlsProof(remotePeers[0].rId, {
+        from: 'p_remote_0',
+        to: 'p_bob_local',
+        room: '#webrtc',
+        dtlsFingerprint: rotatedFp0
+      })
+      signaling.dispatchEvent(new CustomEvent('signal', {
+        detail: {
+          room: '#webrtc',
+          nostrPubkey: '0'.repeat(64),
+          payload: {
+            msgId: 'offer_reloaded_0',
+            type: 'offer',
+            room: '#webrtc',
+            from: 'p_remote_0',
+            to: 'p_bob_local',
+            pubkey: remotePeers[0].rId.pubkey,
+            nick: 'peer0',
+            fingerprint: remotePeers[0].rId.fingerprint,
+            data: {
+              type: 'offer',
+              sdp: `v=0\r\no=- 99 1 IN IP4 127.0.0.1\r\na=fingerprint:${rotatedFp0}\r\n`
+            },
+            dtlsProof: rotatedProof0
+          }
+        }
+      }))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      assert.equal(mitmAlerts.length, 1)
+      assert.equal(oldPc0._isClosed(), true)
+      assert.notEqual(mesh.peers.get('p_remote_0').pc, oldPc0)
+      assert.equal(mesh.peers.get('p_remote_0').dtlsStatus, 'verified')
+
+      // 3. Test incoming file MIME sanitization (text/html -> application/octet-stream)
+      const completedFiles = []
+      mesh.addEventListener('file-complete', ({ detail }) => completedFiles.push(detail))
+
+      const dc0 = mesh.peers.get('p_remote_0').chatChannel
+      const htmlBytes = new TextEncoder().encode('<script>alert(1)</script>')
+      const htmlTid = 'a1'.repeat(16)
+      const htmlMeta = await signEnvelope(remotePeers[0].rId, {
+        id: 'fm_html',
+        kind: 'file-meta',
+        room: '#webrtc',
+        from: 'p_remote_0',
+        nick: 'peer0',
+        fingerprint: remotePeers[0].rId.fingerprint,
+        ts: Date.now(),
+        body: 'exploit.html',
+        meta: {
+          transferId: htmlTid,
+          name: 'exploit.html',
+          size: htmlBytes.byteLength,
+          mime: 'text/html',
+          totalChunks: 1
+        }
+      })
+      const msgEvMeta = new Event('message')
+      msgEvMeta.data = JSON.stringify(htmlMeta)
+      dc0.dispatchEvent(msgEvMeta)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const chunkEv = new Event('message')
+      chunkEv.data = packFileChunk(htmlTid, 0, 1, htmlBytes)
+      dc0.dispatchEvent(chunkEv)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+
+      assert.equal(completedFiles.length, 1)
+      assert.equal(completedFiles[0].mime, 'application/octet-stream')
+      assert.equal(completedFiles[0].blob.type, 'application/octet-stream')
+
+      // 4. Test incomingFiles per-peer cap (1), global cap (4), byte-overflow abort, and inactivity TTL cleanup
+      for (let i = 0; i < 5; i++) {
+        const { rId, peerId } = remotePeers[i]
+        const dc = mesh.peers.get(peerId).chatChannel
+        const tidA = `${i}a`.padStart(2, '0').repeat(16)
+        const envA = await signEnvelope(rId, {
+          id: `fm_cap_a_${i}`,
+          kind: 'file-meta',
+          room: '#webrtc',
+          from: peerId,
+          nick: `peer${i}`,
+          fingerprint: rId.fingerprint,
+          ts: Date.now(),
+          body: `f_${i}.bin`,
+          meta: {
+            transferId: tidA,
+            name: `f_${i}.bin`,
+            size: 100,
+            mime: 'image/png',
+            totalChunks: 1
+          }
+        })
+        const ev1 = new Event('message')
+        ev1.data = JSON.stringify(envA)
+        dc.dispatchEvent(ev1)
+
+        // Second concurrent transfer from same peer -> rejected by per-peer cap (1)
+        const tidB = `${i}b`.padStart(2, '0').repeat(16)
+        const envB = await signEnvelope(rId, {
+          id: `fm_cap_b_${i}`,
+          kind: 'file-meta',
+          room: '#webrtc',
+          from: peerId,
+          nick: `peer${i}`,
+          fingerprint: rId.fingerprint,
+          ts: Date.now(),
+          body: `f2_${i}.bin`,
+          meta: {
+            transferId: tidB,
+            name: `f2_${i}.bin`,
+            size: 100,
+            mime: 'image/png',
+            totalChunks: 1
+          }
+        })
+        const ev2 = new Event('message')
+        ev2.data = JSON.stringify(envB)
+        dc.dispatchEvent(ev2)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      assert.equal(mesh.incomingFiles.size, MAX_ACTIVE_TRANSFERS_GLOBAL)
+
+      // Oversized chunk (> declared 100 bytes or > CHUNK_SIZE) aborts transfer immediately
+      const firstActiveTid = [...mesh.incomingFiles.keys()][0]
+      const firstTransfer = mesh.incomingFiles.get(firstActiveTid)
+      const firstDc = mesh.peers.get(firstTransfer.from).chatChannel
+      const overflowChunkEv = new Event('message')
+      overflowChunkEv.data = packFileChunk(firstActiveTid, 0, 1, new Uint8Array(CHUNK_SIZE + 16))
+      firstDc.dispatchEvent(overflowChunkEv)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(mesh.incomingFiles.has(firstActiveTid), false)
+
+      // Wait past 80ms inactivity timeout -> all remaining stalled transfers are aborted & freed
+      await new Promise((resolve) => setTimeout(resolve, 110))
+      assert.equal(mesh.incomingFiles.size, 0)
+    } finally {
+      mesh.destroy()
+    }
   })
 })

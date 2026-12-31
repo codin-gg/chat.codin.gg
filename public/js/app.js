@@ -1,7 +1,9 @@
 import {
   PeerMesh,
+  SAFE_INLINE_MIMES,
   loadOrCreateIdentity,
-  rotateIdentity
+  rotateIdentity,
+  sanitizeFileMime
 } from './mesh.js'
 import {
   SSHSIG_NAMESPACE,
@@ -420,14 +422,16 @@ function buildFileCard (entry) {
     const link = document.createElement('a')
     link.className = 'file-download-link'
     link.href = entry.file.objectUrl
-    link.download = entry.file.name
+    link.download = entry.file.name || 'download.bin'
+    link.rel = 'noopener'
     link.textContent = 'Download'
     foot.appendChild(link)
   }
 
   card.append(top, track, foot)
 
-  if (entry.file.complete && entry.file.objectUrl && entry.file.mime.startsWith('image/')) {
+  const safeMime = sanitizeFileMime(entry.file.mime)
+  if (entry.file.complete && entry.file.objectUrl && SAFE_INLINE_MIMES.includes(safeMime)) {
     const img = document.createElement('img')
     img.className = 'file-preview-img'
     img.src = entry.file.objectUrl

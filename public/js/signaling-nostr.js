@@ -11,6 +11,10 @@ const HKDF_INFO = 'aes-256-gcm'
 const RELAY_CONFIG_STORAGE_KEY = 'chat.codin.gg:relays:v2'
 const SESSION_NOSTR_SECKEY = 'chat.codin.gg:nostr-seckey:v1'
 const MAX_SEEN_EVENT_IDS = 4096
+const BASE_RECONNECT_MS = 1500
+const MAX_RECONNECT_MS = 60000
+const HEALTH_CHECK_TIMEOUT_MS = 2500
+const HEALTH_CHECK_SUB_ID = '__hc_probe'
 
 export const FALLBACK_RELAYS = [
   'wss://nostr.codin.gg',
@@ -181,6 +185,13 @@ export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
   return defaults
 }
 
+export function computeReconnectBackoffMs (attempt, randomVal = Math.random()) {
+  const safeAttempt = Math.max(0, Math.min(10, Number(attempt) || 0))
+  const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** safeAttempt))
+  const jitterFactor = 0.8 + (Math.max(0, Math.min(1, randomVal)) * 0.4)
+  return Math.min(MAX_RECONNECT_MS, Math.max(BASE_RECONNECT_MS, Math.round(exp * jitterFactor)))
+}
+
 function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
   const defaults = resolveDefaultRelayList(locationLike, explicitPrimaryUrl)
 
@@ -242,6 +253,9 @@ export class NostrSignalingPool extends EventTarget {
     this.seckey = keys.seckey
     this.pubkey = keys.pubkey
     this.destroyed = false
+    this.started = false
+    this.wsFactory = options.wsFactory || null
+    this.healthCheckTimeoutMs = options.healthCheckTimeoutMs ?? HEALTH_CHECK_TIMEOUT_MS
 
     const initialConfigs = options.relays || loadRelayPrefs(options.primaryUrl, options.location)
 
@@ -262,16 +276,190 @@ export class NostrSignalingPool extends EventTarget {
         isCustom: Boolean(cfg.isCustom),
         state: cfg.enabled ? 'disconnected' : 'disabled',
         ws: null,
-        reconnectDelay: 1200,
+        reconnectAttempt: 0,
+        reconnectDelay: BASE_RECONNECT_MS,
         reconnectTimer: null,
+        reconnectPaused: false,
+        healthCheckTimer: null,
         rxEvents: 0,
         txEvents: 0
       })
     }
+
+    this.#bindEnvironmentListeners()
   }
 
   emit (name, detail) {
     this.dispatchEvent(new CustomEvent(name, { detail }))
+  }
+
+  hasOpenRelay () {
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
+    for (const r of this.relays.values()) {
+      if (r.enabled && r.ws && r.ws.readyState === openState) {
+        return true
+      }
+    }
+    return false
+  }
+
+  #shouldPauseReconnects () {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return true
+    }
+    if (typeof document !== 'undefined' && document.hidden === true) {
+      return true
+    }
+    return false
+  }
+
+  #bindEnvironmentListeners () {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this._onOnline = () => {
+        if (this.destroyed || !this.started) return
+        this.forceHealthCheckAndReconnect('online')
+      }
+      this._onOffline = () => {
+        if (this.destroyed) return
+        this.#pauseAllReconnectTimers()
+      }
+      window.addEventListener('online', this._onOnline)
+      window.addEventListener('offline', this._onOffline)
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._onVisibilityChange = () => {
+        if (this.destroyed || !this.started) return
+        if (document.hidden) {
+          this.#pauseAllReconnectTimers()
+        } else if (!this.#shouldPauseReconnects()) {
+          this.#resumePausedRelays()
+        }
+      }
+      document.addEventListener('visibilitychange', this._onVisibilityChange)
+    }
+
+    const netConn = typeof navigator !== 'undefined' ? navigator.connection : null
+    if (netConn && typeof netConn.addEventListener === 'function') {
+      this._netConn = netConn
+      this._onNetConnChange = () => {
+        if (this.destroyed || !this.started) return
+        if (this.#shouldPauseReconnects()) {
+          this.#pauseAllReconnectTimers()
+        } else {
+          this.forceHealthCheckAndReconnect('connection-change')
+        }
+      }
+      netConn.addEventListener('change', this._onNetConnChange)
+    }
+  }
+
+  #pauseAllReconnectTimers () {
+    for (const relay of this.relays.values()) {
+      if (relay.reconnectTimer) {
+        clearTimeout(relay.reconnectTimer)
+        relay.reconnectTimer = null
+        if (relay.enabled) {
+          relay.reconnectPaused = true
+        }
+      }
+    }
+  }
+
+  #resumePausedRelays () {
+    if (this.destroyed || this.#shouldPauseReconnects()) return
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
+    const connectingState = typeof WebSocket !== 'undefined' ? WebSocket.CONNECTING : 0
+
+    for (const relay of this.relays.values()) {
+      if (!relay.enabled) continue
+      const isLive = relay.ws && (relay.ws.readyState === openState || relay.ws.readyState === connectingState)
+      if (!isLive && (relay.reconnectPaused || !relay.reconnectTimer)) {
+        relay.reconnectPaused = false
+        relay.reconnectAttempt = 0
+        relay.reconnectDelay = BASE_RECONNECT_MS
+        this.#connectSingleRelay(relay)
+      }
+    }
+  }
+
+  forceHealthCheckAndReconnect (reason = 'network-switch') {
+    if (this.destroyed || !this.started) return
+    if (this.#shouldPauseReconnects()) {
+      this.#pauseAllReconnectTimers()
+      return
+    }
+
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
+    const connectingState = typeof WebSocket !== 'undefined' ? WebSocket.CONNECTING : 0
+
+    for (const relay of this.relays.values()) {
+      if (!relay.enabled) continue
+      if (relay.reconnectTimer) {
+        clearTimeout(relay.reconnectTimer)
+        relay.reconnectTimer = null
+      }
+      relay.reconnectPaused = false
+
+      if (!relay.ws || (relay.ws.readyState !== openState && relay.ws.readyState !== connectingState)) {
+        relay.reconnectAttempt = 0
+        relay.reconnectDelay = BASE_RECONNECT_MS
+        this.#connectSingleRelay(relay)
+        continue
+      }
+
+      if (relay.ws.readyState === openState) {
+        this.#probeOpenRelayHealth(relay, reason)
+      }
+    }
+  }
+
+  #probeOpenRelayHealth (relay, reason) {
+    const ws = relay.ws
+    if (!ws) return
+    this.#clearHealthCheckTimer(relay)
+
+    relay.healthCheckTimer = setTimeout(() => {
+      relay.healthCheckTimer = null
+      if (this.destroyed || relay.ws !== ws || !relay.enabled) return
+      relay.ws = null
+      relay.state = 'disconnected'
+      try { ws.close() } catch {}
+      this.emit('wire', {
+        category: 'NOSTR',
+        summary: `Relay stale after ${reason}, reconnecting: ${relay.url}`
+      })
+      relay.reconnectAttempt = 0
+      relay.reconnectDelay = BASE_RECONNECT_MS
+      this.#connectSingleRelay(relay)
+      this.#emitState()
+    }, this.healthCheckTimeoutMs)
+
+    try {
+      ws.send(JSON.stringify([
+        'REQ',
+        HEALTH_CHECK_SUB_ID,
+        { kinds: [NOSTR_PRESENCE_KIND], limit: 0 }
+      ]))
+    } catch {
+      this.#clearHealthCheckTimer(relay)
+      if (relay.ws === ws) {
+        relay.ws = null
+        relay.state = 'disconnected'
+        try { ws.close() } catch {}
+        relay.reconnectAttempt = 0
+        relay.reconnectDelay = BASE_RECONNECT_MS
+        this.#connectSingleRelay(relay)
+        this.#emitState()
+      }
+    }
+  }
+
+  #clearHealthCheckTimer (relay) {
+    if (relay.healthCheckTimer) {
+      clearTimeout(relay.healthCheckTimer)
+      relay.healthCheckTimer = null
+    }
   }
 
   rotateSessionKeys () {
@@ -310,6 +498,7 @@ export class NostrSignalingPool extends EventTarget {
 
   connect () {
     if (this.destroyed) return
+    this.started = true
     for (const relay of this.relays.values()) {
       if (relay.enabled) {
         this.#connectSingleRelay(relay)
@@ -322,13 +511,16 @@ export class NostrSignalingPool extends EventTarget {
     const relay = this.relays.get(url)
     if (!relay) return
     relay.enabled = Boolean(enabled)
+    relay.reconnectPaused = false
     if (relay.reconnectTimer) {
       clearTimeout(relay.reconnectTimer)
       relay.reconnectTimer = null
     }
+    this.#clearHealthCheckTimer(relay)
 
     if (relay.enabled) {
-      relay.reconnectDelay = 1200
+      relay.reconnectAttempt = 0
+      relay.reconnectDelay = BASE_RECONNECT_MS
       this.#connectSingleRelay(relay)
     } else {
       if (relay.ws) {
@@ -360,8 +552,11 @@ export class NostrSignalingPool extends EventTarget {
       isCustom: true,
       state: 'disconnected',
       ws: null,
-      reconnectDelay: 1200,
+      reconnectAttempt: 0,
+      reconnectDelay: BASE_RECONNECT_MS,
       reconnectTimer: null,
+      reconnectPaused: false,
+      healthCheckTimer: null,
       rxEvents: 0,
       txEvents: 0
     }
@@ -381,37 +576,46 @@ export class NostrSignalingPool extends EventTarget {
   unsubscribeRoom (room) {
     if (!this.subscribedRooms.has(room)) return
     this.subscribedRooms.delete(room)
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
     for (const relay of this.relays.values()) {
-      if (relay.ws && relay.ws.readyState === WebSocket.OPEN) {
+      if (relay.ws && relay.ws.readyState === openState) {
         relay.ws.send(JSON.stringify(['CLOSE', `sig:${room}`]))
       }
     }
   }
 
-  async publishRoomPresence (room, peerId, payload) {
+  async publishRoomPresence (room, peerId, payload, options = {}) {
     const encrypted = await encryptRoomSignal(room, payload)
     const topicTag = getRoomTopicTag(room)
+    const targetUrls = options.targetRelayUrls
+      ? new Set(options.targetRelayUrls)
+      : null
+    const onlyReplaceable = Boolean(options.onlyReplaceable)
 
-    const [replaceableEv, ephemeralEv] = await Promise.all([
-      signNostrEventAsync({
-        kind: NOSTR_PRESENCE_KIND,
-        tags: [
-          ['d', `${peerId}:${room}`],
-          ['t', topicTag]
-        ],
-        content: encrypted
-      }, this.seckey),
-      signNostrEventAsync({
-        kind: NOSTR_SIGNAL_KIND,
-        tags: [['t', topicTag]],
-        content: encrypted
-      }, this.seckey)
-    ])
+    const replaceableEv = await signNostrEventAsync({
+      kind: NOSTR_PRESENCE_KIND,
+      tags: [
+        ['d', `${peerId}:${room}`],
+        ['t', topicTag]
+      ],
+      content: encrypted
+    }, this.seckey)
 
     this.#rememberEventId(replaceableEv.id)
+    const sentA = this.#broadcastEventToRelays(replaceableEv, targetUrls)
+
+    if (onlyReplaceable) {
+      return sentA > 0
+    }
+
+    const ephemeralEv = await signNostrEventAsync({
+      kind: NOSTR_SIGNAL_KIND,
+      tags: [['t', topicTag]],
+      content: encrypted
+    }, this.seckey)
+
     this.#rememberEventId(ephemeralEv.id)
-    const sentA = this.#broadcastEventToRelays(replaceableEv)
-    const sentB = this.#broadcastEventToRelays(ephemeralEv)
+    const sentB = this.#broadcastEventToRelays(ephemeralEv, targetUrls)
     return sentA > 0 || sentB > 0
   }
 
@@ -432,14 +636,20 @@ export class NostrSignalingPool extends EventTarget {
     return this.#broadcastEventToRelays(event) > 0
   }
 
-  #broadcastEventToRelays (event) {
+  #broadcastEventToRelays (event, targetUrls = null) {
     let sent = 0
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
     const frame = JSON.stringify(['EVENT', event])
     for (const relay of this.relays.values()) {
-      if (relay.enabled && relay.ws && relay.ws.readyState === WebSocket.OPEN) {
-        relay.ws.send(frame)
-        relay.txEvents += 1
-        sent += 1
+      if (targetUrls && !targetUrls.has(relay.url)) continue
+      if (relay.enabled && relay.ws && relay.ws.readyState === openState) {
+        try {
+          relay.ws.send(frame)
+          relay.txEvents += 1
+          sent += 1
+        } catch {
+          // Socket closing mid-send
+        }
       }
     }
     if (sent > 0) {
@@ -458,17 +668,28 @@ export class NostrSignalingPool extends EventTarget {
 
   #connectSingleRelay (relay) {
     if (this.destroyed || !relay.enabled) return
-    if (typeof WebSocket === 'undefined') return
-    if (relay.ws && (relay.ws.readyState === WebSocket.OPEN || relay.ws.readyState === WebSocket.CONNECTING)) {
+    const WsCtor = this.wsFactory ? null : (typeof WebSocket !== 'undefined' ? WebSocket : null)
+    if (!this.wsFactory && !WsCtor) return
+
+    const openState = WsCtor ? WsCtor.OPEN : 1
+    const connectingState = WsCtor ? WsCtor.CONNECTING : 0
+    if (relay.ws && (relay.ws.readyState === openState || relay.ws.readyState === connectingState)) {
+      return
+    }
+
+    if (this.#shouldPauseReconnects()) {
+      relay.state = 'disconnected'
+      relay.reconnectPaused = true
       return
     }
 
     relay.state = 'connecting'
+    relay.reconnectPaused = false
     this.#emitState()
 
     let ws
     try {
-      ws = new WebSocket(relay.url)
+      ws = this.wsFactory ? this.wsFactory(relay.url) : new WsCtor(relay.url)
     } catch {
       relay.state = 'disconnected'
       this.#scheduleRelayReconnect(relay)
@@ -479,9 +700,11 @@ export class NostrSignalingPool extends EventTarget {
     relay.ws = ws
 
     ws.addEventListener('open', () => {
-      if (relay.ws !== ws) return
+      if (relay.ws !== ws || this.destroyed) return
       relay.state = 'connected'
-      relay.reconnectDelay = 1200
+      relay.reconnectAttempt = 0
+      relay.reconnectDelay = BASE_RECONNECT_MS
+      relay.reconnectPaused = false
       if (relay.isPrimary) {
         this.primaryEverConnected = true
       }
@@ -495,12 +718,13 @@ export class NostrSignalingPool extends EventTarget {
     })
 
     ws.addEventListener('message', (ev) => {
-      if (relay.ws !== ws) return
+      if (relay.ws !== ws || this.destroyed) return
       this.#handleRelayFrame(relay, ev.data)
     })
 
     ws.addEventListener('close', () => {
       if (relay.ws !== ws) return
+      this.#clearHealthCheckTimer(relay)
       relay.ws = null
       relay.state = relay.enabled ? 'disconnected' : 'disabled'
       this.emit('wire', {
@@ -522,7 +746,7 @@ export class NostrSignalingPool extends EventTarget {
         }
       }
 
-      if (relay.enabled) {
+      if (relay.enabled && !this.destroyed) {
         this.#scheduleRelayReconnect(relay)
       }
       this.#emitState()
@@ -535,8 +759,14 @@ export class NostrSignalingPool extends EventTarget {
 
   #scheduleRelayReconnect (relay) {
     if (this.destroyed || !relay.enabled || relay.reconnectTimer) return
-    const delay = relay.reconnectDelay
-    relay.reconnectDelay = Math.min(Math.round(relay.reconnectDelay * 1.8), 15000)
+    if (this.#shouldPauseReconnects()) {
+      relay.reconnectPaused = true
+      return
+    }
+    relay.reconnectPaused = false
+    const delay = computeReconnectBackoffMs(relay.reconnectAttempt)
+    relay.reconnectAttempt += 1
+    relay.reconnectDelay = delay
     relay.reconnectTimer = setTimeout(() => {
       relay.reconnectTimer = null
       this.#connectSingleRelay(relay)
@@ -550,7 +780,8 @@ export class NostrSignalingPool extends EventTarget {
   }
 
   #sendSubscriptionsToRelay (relay) {
-    if (!relay.enabled || !relay.ws || relay.ws.readyState !== WebSocket.OPEN) return
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
+    if (!relay.enabled || !relay.ws || relay.ws.readyState !== openState) return
     const since = Math.floor(Date.now() / 1000) - 180
     for (const room of this.subscribedRooms) {
       const subId = `sig:${room}`
@@ -569,6 +800,7 @@ export class NostrSignalingPool extends EventTarget {
   }
 
   async #handleRelayFrame (relay, raw) {
+    this.#clearHealthCheckTimer(relay)
     if (typeof raw !== 'string') return
     let tuple
     try {
@@ -579,6 +811,15 @@ export class NostrSignalingPool extends EventTarget {
     if (!Array.isArray(tuple) || typeof tuple[0] !== 'string') return
 
     const verb = tuple[0]
+    if ((verb === 'EOSE' || verb === 'CLOSED') && tuple[1] === HEALTH_CHECK_SUB_ID) {
+      if (verb === 'EOSE' && relay.ws) {
+        try {
+          relay.ws.send(JSON.stringify(['CLOSE', HEALTH_CHECK_SUB_ID]))
+        } catch {}
+      }
+      return
+    }
+
     if (verb === 'NOTICE') {
       this.emit('wire', {
         category: 'NOSTR',
@@ -660,11 +901,22 @@ export class NostrSignalingPool extends EventTarget {
 
   destroy () {
     this.destroyed = true
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      if (this._onOnline) window.removeEventListener('online', this._onOnline)
+      if (this._onOffline) window.removeEventListener('offline', this._onOffline)
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      if (this._onVisibilityChange) document.removeEventListener('visibilitychange', this._onVisibilityChange)
+    }
+    if (this._netConn && typeof this._netConn.removeEventListener === 'function' && this._onNetConnChange) {
+      this._netConn.removeEventListener('change', this._onNetConnChange)
+    }
     for (const relay of this.relays.values()) {
       if (relay.reconnectTimer) {
         clearTimeout(relay.reconnectTimer)
         relay.reconnectTimer = null
       }
+      this.#clearHealthCheckTimer(relay)
       if (relay.ws) {
         const ws = relay.ws
         relay.ws = null

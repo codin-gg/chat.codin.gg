@@ -10,8 +10,13 @@ import {
   DEFAULT_RING_BUFFER_MAX,
   createEd25519Identity,
   createPeerNode,
+  decodeDataChannelFrame,
   loadNodeIdentity
 } from '../lib/peer-node.js'
+import {
+  packFileChunk,
+  signEnvelope
+} from '../public/js/mesh.js'
 import {
   SSHSIG_NAMESPACE,
   buildDelegationChallenge,
@@ -683,6 +688,10 @@ describe('Headless PeerNode + @gg-done bot over embedded Nostr relay & loopback 
       const reloadedHistory = reloadedDaemon.getRoomHistory('#lobby')
       assert.equal(reloadedHistory.length, 250)
       assert.equal(reloadedHistory[249].body, 'cap-msg-254')
+
+      // Advance clock past 5000ms rate-limit window -> stale peer rate windows prune to 0
+      clockMs += 6000
+      assert.equal(botA.getTrackedRatePeers(), 0)
     } finally {
       botA.detach()
       botB.detach()
@@ -693,6 +702,207 @@ describe('Headless PeerNode + @gg-done bot over embedded Nostr relay & loopback 
       await reloadedDaemon?.stop()
       await new Promise((resolve) => server.close(resolve))
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('handles ArrayBuffer and TypedArray DataChannel JSON frames, routes binary file chunks past JSON.parse, and clears pubkey claim caches on unclaim', async () => {
+    const server = createSignalingServer({ heartbeatMs: 0 })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const relayUrl = `ws://127.0.0.1:${port}/nostr`
+    const rtcNetwork = createInMemoryRtcNetwork()
+
+    const exp = Math.floor(Date.now() / 1000) + 3600
+    const botIdentity = await createEd25519Identity('gg-done')
+    const carolIdentity = await createEd25519Identity('carol')
+    const carolFixture = await generateEd25519SshFixture('carol', carolIdentity.sessionPubkeyHex, exp)
+
+    const mockFetchImpl = async (url) => {
+      const match = String(url).match(/\/users\/([^/]+)\/(keys|ssh_signing_keys)/)
+      const user = match ? decodeURIComponent(match[1]).toLowerCase() : ''
+      if (user !== 'carol') {
+        return { ok: false, status: 404, async json () { return {} } }
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json () {
+          return [{ id: 1, key: carolFixture.authorizedKeyLine }]
+        }
+      }
+    }
+
+    const botNode = createPeerNode({
+      peerId: 'p_bot_ab',
+      identity: botIdentity,
+      rooms: ['#lobby'],
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const aliceNode = createPeerNode({
+      peerId: 'p_carol_ab',
+      identity: carolIdentity,
+      delegation: {
+        ghUser: 'carol',
+        challenge: carolFixture.challenge,
+        sshsig: carolFixture.sshsig
+      },
+      rooms: ['#lobby'],
+      relays: [relayUrl],
+      rtcFactory: rtcNetwork,
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const bot = attachGgDoneBot(botNode, { maxCommands: 20, windowMs: 5000 })
+
+    try {
+      const openA = waitForEvent(botNode, 'peer-open', (d) => d.peerId === 'p_carol_ab')
+      const openB = waitForEvent(aliceNode, 'peer-open', (d) => d.peerId === 'p_bot_ab')
+      await botNode.start()
+      await aliceNode.start()
+      await Promise.all([openA, openB])
+
+      const aliceToBotPeer = aliceNode.peers.get('p_bot_ab')
+
+      // 1. Send signed chat envelope as raw ArrayBuffer over ch0:chat -> PeerNode decodes & @gg-done replies!
+      const abEnv = await signEnvelope(carolIdentity, {
+        id: 'ab_ping_01',
+        kind: 'msg',
+        room: '#lobby',
+        from: aliceNode.localPeerId,
+        nick: carolIdentity.nick,
+        fingerprint: carolIdentity.fingerprint,
+        ts: Date.now(),
+        body: '!ping arraybuffer-frame',
+        meta: {
+          claim: {
+            ghUser: 'carol',
+            challenge: carolFixture.challenge,
+            sshsig: carolFixture.sshsig
+          }
+        }
+      })
+      const abBytes = textEncoder.encode(JSON.stringify(abEnv))
+      const rawArrayBuffer = abBytes.buffer.slice(abBytes.byteOffset, abBytes.byteOffset + abBytes.byteLength)
+
+      const abReplyPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.includes('arraybuffer-frame'))
+      aliceToBotPeer.chatChannel.send(rawArrayBuffer)
+      const abReply = await abReplyPromise
+      assert.match(abReply.body, /caller=@carol \(Ed25519\+SSHSIG verified\)/)
+
+      // 2. Send signed chat envelope as Uint8Array view over ch0:chat -> PeerNode decodes & @gg-done replies!
+      const u8Env = await signEnvelope(carolIdentity, {
+        id: 'u8_ping_02',
+        kind: 'msg',
+        room: '#lobby',
+        from: aliceNode.localPeerId,
+        nick: carolIdentity.nick,
+        fingerprint: carolIdentity.fingerprint,
+        ts: Date.now(),
+        body: '!echo typedarray-view'
+      })
+      const u8ReplyPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.includes('typedarray-view'))
+      aliceToBotPeer.chatChannel.send(textEncoder.encode(JSON.stringify(u8Env)))
+      const u8Reply = await u8ReplyPromise
+      assert.match(u8Reply.body, /text="typedarray-view"/)
+
+      // 3. Send binary 16 KiB file chunk (even crafting transferId starting with 0x7b 0x22 '{"' and ending slice with 0x7d '}')
+      //    after file-meta -> MUST bypass JSON.parse and emit binary-chunk!
+      const trickyTid = '7b22' + 'aa'.repeat(14)
+      const trickyPayload = new Uint8Array(64)
+      trickyPayload.fill(0x41)
+      trickyPayload[63] = 0x7d // '}'
+
+      const fileMetaEnv = await signEnvelope(carolIdentity, {
+        id: 'fm_tricky',
+        kind: 'file-meta',
+        room: '#lobby',
+        from: aliceNode.localPeerId,
+        nick: carolIdentity.nick,
+        fingerprint: carolIdentity.fingerprint,
+        ts: Date.now(),
+        body: 'chunk.bin',
+        meta: {
+          transferId: trickyTid,
+          name: 'chunk.bin',
+          size: 64,
+          mime: 'application/octet-stream',
+          totalChunks: 1
+        }
+      })
+      aliceToBotPeer.chatChannel.send(JSON.stringify(fileMetaEnv))
+      await new Promise((resolve) => setTimeout(resolve, 25))
+
+      const origJsonParse = JSON.parse
+      let binaryPassedToJsonParse = false
+      JSON.parse = function (str, ...rest) {
+        if (typeof str === 'string' && str.includes('AAAA')) {
+          binaryPassedToJsonParse = true
+        }
+        return origJsonParse.call(this, str, ...rest)
+      }
+
+      try {
+        const binChunkPromise = waitForEvent(botNode, 'binary-chunk', (c) => c.transferId === trickyTid)
+        const binaryFrame = packFileChunk(trickyTid, 0, 1, trickyPayload)
+        aliceToBotPeer.chatChannel.send(binaryFrame)
+        const rxBin = await binChunkPromise
+        assert.equal(rxBin.byteLength, 24 + 64)
+        assert.equal(botNode.totals.binaryChunksRx, 1)
+        assert.equal(binaryPassedToJsonParse, false)
+
+        // Unit check decodeDataChannelFrame on non-JSON raw binary Buffer without prior file-meta
+        const rawRandomChunk = Buffer.from(packFileChunk('deadbeef'.repeat(4), 0, 1, crypto.randomBytes(32)))
+        const decodedRandom = decodeDataChannelFrame(rawRandomChunk)
+        assert.equal(decodedRandom.kind, 'binary')
+      } finally {
+        JSON.parse = origJsonParse
+      }
+
+      // 4. Send signed unclaim envelope -> clears BOTH verifiedClaimsByPeerId and verifiedClaimsByPubkey
+      const unclaimEnv = await signEnvelope(carolIdentity, {
+        id: 'unclaim_01',
+        kind: 'unclaim',
+        room: '',
+        from: aliceNode.localPeerId,
+        nick: carolIdentity.nick,
+        fingerprint: carolIdentity.fingerprint,
+        ts: Date.now(),
+        body: 'carol'
+      })
+      aliceToBotPeer.chatChannel.send(JSON.stringify(unclaimEnv))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+
+      assert.equal(botNode.verifiedClaimsByPeerId.has('p_carol_ab'), false)
+      assert.equal(botNode.verifiedClaimsByPubkey.has(carolIdentity.pubkey), false)
+
+      const postUnclaimEnv = await signEnvelope(carolIdentity, {
+        id: 'post_unclaim_ping',
+        kind: 'msg',
+        room: '#lobby',
+        from: aliceNode.localPeerId,
+        nick: carolIdentity.nick,
+        fingerprint: carolIdentity.fingerprint,
+        ts: Date.now(),
+        body: '!ping after-unclaim'
+      })
+      const unclaimedReplyPromise = waitForEvent(aliceNode, 'chat-message', (m) => m.body.includes('after-unclaim'))
+      aliceToBotPeer.chatChannel.send(JSON.stringify(postUnclaimEnv))
+      const unclaimedReply = await unclaimedReplyPromise
+      assert.match(unclaimedReply.body, /Ed25519 verified \(unclaimed ~\)/)
+    } finally {
+      bot.detach()
+      await aliceNode.stop()
+      await botNode.stop()
+      await new Promise((resolve) => server.close(resolve))
     }
   })
 })
