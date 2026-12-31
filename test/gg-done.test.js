@@ -21,7 +21,8 @@ import {
   SSHSIG_NAMESPACE,
   buildDelegationChallenge,
   buildSshSigSigningPayload,
-  bytesToBase64
+  bytesToBase64,
+  clearGitHubKeysCache
 } from '../public/js/sshsig.js'
 import { createSignalingServer } from '../server.js'
 
@@ -901,6 +902,195 @@ describe('Headless PeerNode + @gg-done bot over embedded Nostr relay & loopback 
     } finally {
       bot.detach()
       await aliceNode.stop()
+      await botNode.stop()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})
+
+describe('Real @dgram/rtc UDP / DTLS 1.2 / SCTP wire integration over server.js Nostr relay', () => {
+  it('connects two default createPeerNode() instances over real UDP/DTLS/SCTP, binds DTLS fingerprints, frames ArrayBuffer/Uint8Array on SCTP stream id:0, and answers @gg-done !wire & !echo', async () => {
+    clearGitHubKeysCache()
+    const server = createSignalingServer({ heartbeatMs: 0 })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const relayUrl = `ws://127.0.0.1:${port}/nostr`
+
+    const exp = Math.floor(Date.now() / 1000) + 3600
+    const botIdentity = await createEd25519Identity('gg-done')
+    const botFixture = await generateEd25519SshFixture('gg-done', botIdentity.sessionPubkeyHex, exp)
+
+    const daveIdentity = await createEd25519Identity('dave')
+    const daveFixture = await generateEd25519SshFixture('dave', daveIdentity.sessionPubkeyHex, exp)
+
+    const keyMap = new Map([
+      ['gg-done', botFixture.authorizedKeyLine],
+      ['dave', daveFixture.authorizedKeyLine]
+    ])
+
+    const mockFetchImpl = async (url) => {
+      const match = String(url).match(/\/users\/([^/]+)\/(keys|ssh_signing_keys)/)
+      const user = match ? decodeURIComponent(match[1]).toLowerCase() : ''
+      const line = keyMap.get(user)
+      if (!line) {
+        return { ok: false, status: 404, async json () { return {} } }
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json () {
+          return [{ id: 1, key: line }]
+        }
+      }
+    }
+
+    // No rtcFactory supplied -> createPeerNode dynamically imports real @dgram/rtc RTCPeerConnection!
+    const botNode = createPeerNode({
+      peerId: 'p_bot_dgram_01',
+      identity: botIdentity,
+      delegation: {
+        ghUser: 'gg-done',
+        challenge: botFixture.challenge,
+        sshsig: botFixture.sshsig
+      },
+      rooms: ['#webrtc'],
+      relays: [relayUrl],
+      iceServers: [],
+      rtcConfig: {
+        discoverAddresses: () => ['127.0.0.1']
+      },
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const daveNode = createPeerNode({
+      peerId: 'p_dave_dgram_02',
+      identity: daveIdentity,
+      delegation: {
+        ghUser: 'dave',
+        challenge: daveFixture.challenge,
+        sshsig: daveFixture.sshsig
+      },
+      rooms: ['#webrtc'],
+      relays: [relayUrl],
+      iceServers: [],
+      rtcConfig: {
+        discoverAddresses: () => ['127.0.0.1']
+      },
+      fetchImpl: mockFetchImpl,
+      reconnectRelays: false,
+      pingIntervalMs: 0,
+      presenceIntervalMs: 0
+    })
+
+    const bot = attachGgDoneBot(botNode, { maxCommands: 20, windowMs: 5000 })
+
+    try {
+      const botPeerOpen = waitForEvent(botNode, 'peer-open', (d) => d.peerId === 'p_dave_dgram_02', 8000)
+      const davePeerOpen = waitForEvent(daveNode, 'peer-open', (d) => d.peerId === 'p_bot_dgram_01', 8000)
+
+      await botNode.start()
+      await daveNode.start()
+      await Promise.all([botPeerOpen, davePeerOpen])
+
+      // Verify real DTLS 1.2 X.509 certificate SHA-256 fingerprint cross-binding & SCTP stream id:0
+      const botSession = botNode.getPeerSession('p_dave_dgram_02')
+      const daveSession = daveNode.getPeerSession('p_bot_dgram_01')
+
+      assert.ok(botSession)
+      assert.ok(daveSession)
+      assert.equal(botSession.dtlsStatus, 'verified')
+      assert.equal(daveSession.dtlsStatus, 'verified')
+      assert.equal(botSession.iceState, 'connected')
+      assert.equal(daveSession.iceState, 'connected')
+      assert.equal(botSession.chatState, 'open')
+      assert.equal(botSession.telemetryState, 'open')
+      assert.equal(botSession.localFingerprints[0], daveSession.remoteFingerprints[0])
+      assert.equal(daveSession.localFingerprints[0], botSession.remoteFingerprints[0])
+
+      const daveToBotPeer = daveNode.peers.get('p_bot_dgram_01')
+      assert.equal(daveToBotPeer.chatChannel.id, 0)
+      assert.equal(daveToBotPeer.telemetryChannel.id, 1)
+
+      // 1. Standard string message (!wire) over SCTP stream id:0 (PPID WebRTC String)
+      const wireReplyPromise = waitForEvent(
+        daveNode,
+        'chat-message',
+        (m) => m.room === '#webrtc' && m.body.startsWith('[wire]'),
+        6000
+      )
+      await daveNode.sendRoomMessage('#webrtc', '!wire')
+      const wireReply = await wireReplyPromise
+      assert.equal(wireReply.ghUser, 'gg-done')
+      assert.match(wireReply.body, /dtls=verified/)
+      assert.match(wireReply.body, /ice=connected/)
+      assert.match(wireReply.body, /sctp=\[ch0:chat=open, ch1:telemetry=open\]/)
+
+      // 2. Raw ArrayBuffer JSON envelope (!echo) over real @dgram/rtc SCTP stream id:0 (PPID WebRTC Binary)
+      const abEchoEnv = await signEnvelope(daveIdentity, {
+        id: 'dgram_ab_echo',
+        kind: 'msg',
+        room: '#webrtc',
+        from: daveNode.localPeerId,
+        nick: daveIdentity.nick,
+        fingerprint: daveIdentity.fingerprint,
+        ts: Date.now(),
+        body: '!echo real-udp-dtls-sctp-arraybuffer',
+        meta: {
+          claim: {
+            ghUser: 'dave',
+            challenge: daveFixture.challenge,
+            sshsig: daveFixture.sshsig
+          }
+        }
+      })
+      const abEncoded = textEncoder.encode(JSON.stringify(abEchoEnv))
+      const abFrame = abEncoded.buffer.slice(abEncoded.byteOffset, abEncoded.byteOffset + abEncoded.byteLength)
+
+      const abEchoReplyPromise = waitForEvent(
+        daveNode,
+        'chat-message',
+        (m) => m.body.includes('real-udp-dtls-sctp-arraybuffer'),
+        6000
+      )
+      daveToBotPeer.chatChannel.send(abFrame)
+      const abEchoReply = await abEchoReplyPromise
+      assert.match(abEchoReply.body, /caller=@dave \(Ed25519\+SSHSIG verified\)/)
+      assert.match(abEchoReply.body, /text="real-udp-dtls-sctp-arraybuffer"/)
+
+      // 3. Raw Uint8Array TypedArray JSON envelope (!echo) over real @dgram/rtc SCTP stream id:0
+      const u8EchoEnv = await signEnvelope(daveIdentity, {
+        id: 'dgram_u8_echo',
+        kind: 'msg',
+        room: '#webrtc',
+        from: daveNode.localPeerId,
+        nick: daveIdentity.nick,
+        fingerprint: daveIdentity.fingerprint,
+        ts: Date.now(),
+        body: '!echo real-sctp-uint8array'
+      })
+      const u8EchoReplyPromise = waitForEvent(
+        daveNode,
+        'chat-message',
+        (m) => m.body.includes('real-sctp-uint8array'),
+        6000
+      )
+      daveToBotPeer.chatChannel.send(textEncoder.encode(JSON.stringify(u8EchoEnv)))
+      const u8EchoReply = await u8EchoReplyPromise
+      assert.match(u8EchoReply.body, /text="real-sctp-uint8array"/)
+
+      // 4. Binary file chunk over real @dgram/rtc SCTP stream id:0 bypasses JSON.parse
+      const transferId = 'cafe1234'.repeat(4)
+      const chunkBytes = crypto.randomBytes(128)
+      const binPromise = waitForEvent(botNode, 'binary-chunk', (c) => c.transferId === transferId, 6000)
+      daveToBotPeer.chatChannel.send(packFileChunk(transferId, 0, 1, new Uint8Array(chunkBytes)))
+      const rxChunk = await binPromise
+      assert.equal(rxChunk.byteLength, 24 + 128)
+    } finally {
+      bot.detach()
+      await daveNode.stop()
       await botNode.stop()
       await new Promise((resolve) => server.close(resolve))
     }

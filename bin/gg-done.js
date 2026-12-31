@@ -25,7 +25,7 @@ const textEncoder = new TextEncoder()
 
 function sanitizeInline (value, maxChars = MAX_ECHO_CHARS) {
   return String(value ?? '')
-    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\p{Cc}+/gu, ' ')
     .trim()
     .slice(0, maxChars)
 }

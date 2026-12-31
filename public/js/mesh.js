@@ -19,11 +19,13 @@ import { hashArrayBufferSha256Async } from './worker-client.js'
 const IDENTITY_STORAGE_KEY = 'chat.codin.gg:identity:v1'
 const DELEGATION_STORAGE_KEY = 'chat.codin.gg:delegation:v1'
 const SESSION_PEER_ID_KEY = 'chat.codin.gg:peerId:v2'
-const ICE_SERVERS_STORAGE_KEY = 'chat.codin.gg:iceServers:v1'
-
 export const DEFAULT_ICE_SERVERS = Object.freeze([
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.codin.gg:3478' }
+  Object.freeze({
+    urls: Object.freeze([
+      'stun:stun.codin.gg:3478',
+      'stun:stun.cloudflare.com:3478'
+    ])
+  })
 ])
 
 export const SAFE_INLINE_MIMES = Object.freeze([
@@ -77,52 +79,47 @@ export function sanitizeFileMime (rawMime) {
   return SAFE_INLINE_MIME_SET.has(essence) ? essence : 'application/octet-stream'
 }
 
-function isValidIceServerUrl (url) {
-  return typeof url === 'string' && /^(?:stuns?|turns?):[^\s]+$/i.test(url.trim())
+function isValidStunServerUrl (url) {
+  return typeof url === 'string' && /^stuns?:[^\s]+$/i.test(url.trim())
 }
 
 export function resolveIceServers (customOverride = null) {
-  const servers = DEFAULT_ICE_SERVERS.map((s) => ({ urls: s.urls }))
-  const seenUrls = new Set(servers.map((s) => s.urls))
-
-  let rawCustom = customOverride
-  if (rawCustom === null) {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const stored = localStorage.getItem(ICE_SERVERS_STORAGE_KEY)
-        if (stored) {
-          rawCustom = JSON.parse(stored)
-        }
-      }
-    } catch {
-      rawCustom = null
-    }
+  if (customOverride === null || customOverride === undefined) {
+    return DEFAULT_ICE_SERVERS.map((s) => ({
+      urls: Array.isArray(s.urls) ? [...s.urls] : s.urls
+    }))
   }
 
-  const candidateList = Array.isArray(rawCustom)
-    ? rawCustom
-    : (Array.isArray(rawCustom?.iceServers) ? rawCustom.iceServers : [])
+  const candidateList = Array.isArray(customOverride)
+    ? customOverride
+    : (Array.isArray(customOverride?.iceServers) ? customOverride.iceServers : null)
+
+  if (!candidateList) {
+    return DEFAULT_ICE_SERVERS.map((s) => ({
+      urls: Array.isArray(s.urls) ? [...s.urls] : s.urls
+    }))
+  }
+
+  const servers = []
+  const seenUrls = new Set()
 
   for (const entry of candidateList) {
     if (!entry || typeof entry !== 'object') continue
     const urls = Array.isArray(entry.urls)
-      ? entry.urls.filter(isValidIceServerUrl).map((u) => u.trim())
-      : (isValidIceServerUrl(entry.urls) ? [entry.urls.trim()] : [])
+      ? entry.urls.filter(isValidStunServerUrl).map((u) => u.trim())
+      : (isValidStunServerUrl(entry.urls) ? [entry.urls.trim()] : [])
     if (urls.length === 0) continue
 
     const filteredUrls = urls.filter((u) => {
-      if (seenUrls.has(u) && !entry.username && !entry.credential) return false
+      if (seenUrls.has(u)) return false
       seenUrls.add(u)
       return true
     })
     if (filteredUrls.length === 0) continue
 
-    const cleanServer = {
+    servers.push({
       urls: filteredUrls.length === 1 ? filteredUrls[0] : filteredUrls
-    }
-    if (typeof entry.username === 'string') cleanServer.username = entry.username
-    if (typeof entry.credential === 'string') cleanServer.credential = entry.credential
-    servers.push(cleanServer)
+    })
   }
 
   return servers
@@ -1894,12 +1891,12 @@ export class PeerMesh extends EventTarget {
       const localSha256 = extractSha256Fingerprint(localDesc.sdp)
       const dtlsProof = localSha256
         ? await signDtlsProof(this.identity, {
-            from: this.localPeerId,
-            to: remotePeerId,
-            room: sharedRoom,
-            dtlsFingerprint: localSha256,
-            ts: Date.now()
-          })
+          from: this.localPeerId,
+          to: remotePeerId,
+          room: sharedRoom,
+          dtlsFingerprint: localSha256,
+          ts: Date.now()
+        })
         : null
 
       if (this.destroyed || this.peers.get(remotePeerId) !== peer || peer.pc !== pc) {
@@ -2176,12 +2173,12 @@ export class PeerMesh extends EventTarget {
           const localSha256 = extractSha256Fingerprint(localDesc.sdp)
           const dtlsProof = localSha256
             ? await signDtlsProof(this.identity, {
-                from: this.localPeerId,
-                to: remotePeerId,
-                room: msg.room,
-                dtlsFingerprint: localSha256,
-                ts: Date.now()
-              })
+              from: this.localPeerId,
+              to: remotePeerId,
+              room: msg.room,
+              dtlsFingerprint: localSha256,
+              ts: Date.now()
+            })
             : null
 
           if (this.destroyed || this.peers.get(remotePeerId) !== peer || peer.pc !== pc) {

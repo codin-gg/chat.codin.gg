@@ -96,16 +96,16 @@ function createRawWsClient (port, wsPath = '/nostr') {
         if (queue.length > 0) {
           return Promise.resolve(queue.shift())
         }
-        return new Promise((resolveFrame, rejectFrame) => {
+        return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             const idx = waiters.indexOf(onFrame)
             if (idx !== -1) waiters.splice(idx, 1)
-            rejectFrame(new Error('Timed out waiting for WebSocket frame'))
+            reject(new Error('Timed out waiting for WebSocket frame'))
           }, timeoutMs)
 
           function onFrame (frame) {
             clearTimeout(timer)
-            resolveFrame(frame)
+            resolve(frame)
           }
           waiters.push(onFrame)
         })

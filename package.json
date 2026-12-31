@@ -5,12 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "node server.js",
-    "build": "node --check server.js",
+    "build": "npm run lint",
     "start": "node server.js",
     "bot": "node bin/gg-done.js",
     "test": "node --test",
-    "lint": "node --check server.js && node --check lib/nostr.js && node --check lib/ws.js && node --check lib/peer-node.js && node --check bin/gg-done.js && node --check cloudflare/nostr-worker.js && node --check public/sw.js && node --check public/js/schnorr.js && node --check public/js/sshsig.js && node --check public/js/history.js && node --check public/js/worker.js && node --check public/js/worker-client.js && node --check public/js/signaling-nostr.js && node --check public/js/mesh.js && node --check public/js/app.js && node --check test/signaling.test.js && node --check test/sshsig.test.js && node --check test/nostr.test.js && node --check test/gg-done.test.js"
+    "lint": "eslint .",
+    "lint:fix": "eslint --fix ."
   },
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {
+    "@dgram/rtc": "^0.1.0",
+    "eslint": "^9.26.0",
+    "neostandard": "^0.13.0"
+  }
 }

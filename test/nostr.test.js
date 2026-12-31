@@ -145,15 +145,15 @@ function connectNostrWsClient (port, wsPath = '/nostr') {
             return hit
           }
         }
-        return new Promise((resolveTuple, rejectTuple) => {
+        return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
-            rejectTuple(new Error('Timed out waiting for NIP-01 tuple'))
+            reject(new Error('Timed out waiting for NIP-01 tuple'))
           }, timeoutMs)
 
           function checkNext (tuple) {
             if (predicate(tuple)) {
               clearTimeout(timer)
-              resolveTuple(tuple)
+              resolve(tuple)
             } else {
               queue.push(tuple)
               waiters.push(checkNext)
@@ -904,11 +904,17 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
     assert.equal(await verifyEnvelope(validEnv), true)
     assert.equal(await verifyEnvelope({ ...validEnv, body: 'x'.repeat(MAX_ENVELOPE_BODY_CHARS + 1) }), false)
 
-    // Default STUN redundancy + custom TURN merge + exponential jittered backoff [1.5s..60s]
-    assert.equal(DEFAULT_ICE_SERVERS.length, 2)
-    const mergedIce = resolveIceServers([{ urls: 'turn:turn.codin.gg:3478', username: 'u', credential: 'p' }])
-    assert.equal(mergedIce.length, 3)
-    assert.equal(mergedIce[2].urls, 'turn:turn.codin.gg:3478')
+    // Default STUN-only ICE config + TURN rejection + exponential jittered backoff [1.5s..60s]
+    assert.deepEqual(resolveIceServers(), [
+      { urls: ['stun:stun.codin.gg:3478', 'stun:stun.cloudflare.com:3478'] }
+    ])
+    assert.equal(DEFAULT_ICE_SERVERS.length, 1)
+    assert.deepEqual(DEFAULT_ICE_SERVERS[0].urls, [
+      'stun:stun.codin.gg:3478',
+      'stun:stun.cloudflare.com:3478'
+    ])
+    assert.deepEqual(resolveIceServers([{ urls: 'turn:turn.codin.gg:3478', username: 'u', credential: 'p' }]), [])
+    assert.deepEqual(resolveIceServers([]), [])
 
     assert.equal(computeReconnectBackoffMs(0, 0.5), 1500)
     assert.ok(computeReconnectBackoffMs(20, 1) <= 60000)

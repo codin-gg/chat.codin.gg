@@ -56,7 +56,7 @@ export function normalizeRoom (raw) {
 export function sanitizeNick (raw) {
   if (typeof raw !== 'string') return 'anon'
   const cleaned = raw
-    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\p{Cc}/gu, '')
     .trim()
     .replace(/^[@~]+/, '')
     .slice(0, 24)

@@ -1256,7 +1256,7 @@ async function handleSlashCommand (raw) {
     }
 
     case '/nick': {
-      const next = arg.replace(/[\x00-\x1f\x7f]/g, '').replace(/^[@~]+/, '').trim().slice(0, 24)
+      const next = arg.replace(/\p{Cc}/gu, '').replace(/^[@~]+/, '').trim().slice(0, 24)
       if (!next) {
         pushSystemNotice(state.activeRoom, 'Usage: /nick <new_name>', true)
         return
@@ -1926,7 +1926,7 @@ function bindDomEvents () {
 
   els.nickForm.addEventListener('submit', async (event) => {
     event.preventDefault()
-    const next = els.nickInput.value.replace(/[\x00-\x1f\x7f]/g, '').replace(/^[@~]+/, '').trim().slice(0, 24)
+    const next = els.nickInput.value.replace(/\p{Cc}/gu, '').replace(/^[@~]+/, '').trim().slice(0, 24)
     if (!next) return
     await state.mesh.updateNick(next)
     renderIdentity()

@@ -79,7 +79,7 @@ export class NostrRelayDurableObject {
   constructor (ctx, env = {}) {
     this.ctx = ctx
     this.env = env
-    this.nowFn = typeof env.__nowFn === 'function' ? env.__nowFn : (() => Date.now())
+    this.nowFn = typeof env.__nowFn === 'function' ? env.__nowFn : () => Date.now()
     this.rateLimitPerSec = env.RATE_LIMIT_PER_SEC ?? DEFAULT_RATE_LIMIT_PER_SEC
     this.rateLimitBurst = env.RATE_LIMIT_BURST ?? DEFAULT_RATE_LIMIT_BURST
     this.presenceTtlMs = env.PRESENCE_TTL_MS ?? DEFAULT_PRESENCE_TTL_MS
