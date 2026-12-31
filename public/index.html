@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>chat.codin.gg — P2P WebRTC DataChannel Client</title>
+    <meta name="description" content="Zero-dependency peer-to-peer IRC/Slack web client and WebRTC DataChannel signaling relay." />
+    <meta property="og:title" content="chat.codin.gg" />
+    <meta property="og:description" content="Zero-dependency peer-to-peer IRC/Slack web client and WebRTC DataChannel signaling relay." />
+    <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="codin.chat" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell" data-inspector="open">
+      <!-- Left Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Channels and peers">
+        <header class="sidebar-header">
+          <div class="brand-lockup">
+            <span class="brand-wordmark">chat.codin.gg</span>
+          </div>
+          <div id="ws-indicator" class="signal-state" data-state="disconnected" title="NIP-01 Nostr signaling relay status">
+            <span class="state-dot" aria-hidden="true"></span>
+            <span id="ws-label" class="mono">OFFLINE</span>
+          </div>
+        </header>
+
+        <section class="identity-panel" aria-label="Local identity">
+          <div class="identity-row">
+            <div class="identity-main">
+              <span id="local-identity-tag" class="identity-tag mono">~anon#0000</span>
+              <span id="local-identity-alg" class="identity-meta mono">Ed25519 · unclaimed</span>
+            </div>
+            <div class="identity-actions">
+              <button id="claim-open-btn" type="button" class="btn-ghost btn-sm">Claim @gh</button>
+              <button id="identity-edit-btn" type="button" class="btn-ghost btn-sm">Key</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="sidebar-section" aria-label="Channels">
+          <div class="section-head">
+            <h2 class="section-title">Channels</h2>
+            <span id="channel-count" class="mono muted-meta">3</span>
+          </div>
+          <ul id="channel-list" class="channel-list" role="list"></ul>
+          <form id="join-channel-form" class="join-form" autocomplete="off">
+            <input
+              id="join-channel-input"
+              type="text"
+              class="join-input mono"
+              placeholder="#join-channel"
+              aria-label="Join or create channel"
+              maxlength="33"
+            />
+            <button type="submit" class="btn-ghost btn-sm">Join</button>
+          </form>
+        </section>
+
+        <section class="sidebar-section peers-section" aria-label="Direct peers">
+          <div class="section-head">
+            <h2 class="section-title">Direct Peers</h2>
+            <span id="peer-count-badge" class="mono muted-meta">0</span>
+          </div>
+          <ul id="peer-list" class="peer-list" role="list"></ul>
+          <div id="peer-empty" class="peer-empty">
+            <p>No remote peers in this channel yet.</p>
+            <button id="copy-invite-btn" type="button" class="btn-ghost btn-sm">Copy channel link</button>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Mobile backdrop -->
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <!-- Center Main Stream -->
+      <main class="main-column">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="mobile-menu-btn" type="button" class="btn-ghost btn-sm mobile-only" aria-label="Toggle sidebar">
+              Channels
+            </button>
+            <h1 id="active-channel-title" class="channel-heading mono">#lobby</h1>
+            <span class="topbar-sep" aria-hidden="true">·</span>
+            <span id="active-channel-meta" class="topbar-meta mono">0 peers · P2P DTLS/SCTP</span>
+          </div>
+          <div class="topbar-actions">
+            <button id="pwa-install-btn" type="button" class="btn-ghost btn-sm" hidden>
+              Install
+            </button>
+            <button
+              id="notify-toggle-btn"
+              type="button"
+              class="btn-ghost btn-sm"
+              aria-pressed="false"
+              title="Toggle @mention and /dm notifications (/notify)"
+            >
+              Notify
+            </button>
+            <button id="theme-toggle-btn" type="button" class="btn-ghost btn-sm" aria-label="Toggle color theme">
+              Light
+            </button>
+            <button id="inspector-toggle-btn" type="button" class="btn-ghost btn-sm" aria-expanded="true" aria-controls="wire-inspector">
+              Inspector
+            </button>
+          </div>
+        </header>
+
+        <section id="drop-zone" class="stream-container" aria-label="Message stream">
+          <div id="drop-overlay" class="drop-overlay" hidden>
+            <div class="drop-overlay-box">
+              <span class="mono">Drop file to transfer via SCTP DataChannel (16 KiB chunks)</span>
+            </div>
+          </div>
+
+          <div id="message-stream" class="message-stream" role="log" aria-live="polite"></div>
+        </section>
+
+        <div id="typing-bar" class="typing-bar mono" aria-live="polite"></div>
+
+        <form id="composer-form" class="composer" autocomplete="off">
+          <input id="file-input" type="file" hidden />
+          <button id="attach-file-btn" type="button" class="btn-ghost composer-attach" title="Send file P2P over DataChannel">
+            File
+          </button>
+          <textarea
+            id="composer-input"
+            class="composer-input"
+            rows="1"
+            placeholder="Message #lobby or run /claim <gh>, /dm, /notify, /nick, /join, /whois, /help"
+            aria-label="Message or slash command"
+          ></textarea>
+          <button id="send-btn" type="submit" class="btn-primary composer-send">Send</button>
+        </form>
+      </main>
+
+      <!-- Collapsible Right Wire Inspector Drawer -->
+      <aside id="wire-inspector" class="inspector" aria-label="WebRTC wire inspector">
+        <header class="inspector-header">
+          <h2 class="inspector-title">Wire Inspector</h2>
+          <div class="inspector-header-actions">
+            <button id="clear-wire-btn" type="button" class="btn-ghost btn-sm">Clear</button>
+            <button id="close-inspector-btn" type="button" class="btn-ghost btn-sm" aria-label="Close wire inspector">
+              Close
+            </button>
+          </div>
+        </header>
+
+        <section class="inspector-block" aria-label="NIP-01 Nostr signaling relays">
+          <div class="inspector-subhead">
+            <span>Nostr Relays (NIP-01)</span>
+            <span id="inspector-relay-count" class="mono muted-meta">0 active</span>
+          </div>
+          <ul id="relay-list" class="relay-list mono" role="list"></ul>
+          <form id="add-relay-form" class="relay-form" autocomplete="off">
+            <input
+              id="add-relay-input"
+              type="text"
+              class="join-input mono"
+              placeholder="wss://relay.example"
+              aria-label="Add custom Nostr WebSocket relay"
+            />
+            <button type="submit" class="btn-ghost btn-sm">Add</button>
+          </form>
+        </section>
+
+        <section class="inspector-block" aria-label="SCTP DataChannel counters">
+          <div class="inspector-subhead">
+            <span>SCTP DataChannel Bytes</span>
+            <span class="mono muted-meta">id:0 / id:1</span>
+          </div>
+          <div class="counter-grid mono">
+            <div class="counter-cell">
+              <span class="counter-label">ch0:chat TX</span>
+              <span id="stat-chat-tx" class="counter-value">0 B</span>
+            </div>
+            <div class="counter-cell">
+              <span class="counter-label">ch0:chat RX</span>
+              <span id="stat-chat-rx" class="counter-value">0 B</span>
+            </div>
+            <div class="counter-cell">
+              <span class="counter-label">ch1:tel TX</span>
+              <span id="stat-tel-tx" class="counter-value">0 B</span>
+            </div>
+            <div class="counter-cell">
+              <span class="counter-label">ch1:tel RX</span>
+              <span id="stat-tel-rx" class="counter-value">0 B</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="inspector-block" aria-label="Peer DTLS fingerprints">
+          <div class="inspector-subhead">
+            <span>DTLS / SDP MITM Verification</span>
+            <span id="inspector-peer-count" class="mono muted-meta">0 links</span>
+          </div>
+          <div id="fingerprint-list" class="fingerprint-list">
+            <p class="inspector-empty">No active RTCPeerConnection sessions.</p>
+          </div>
+        </section>
+
+        <section class="inspector-block inspector-log-block" aria-label="ICE and SDP event log">
+          <div class="inspector-subhead">
+            <span>Wire Trace</span>
+            <div id="wire-filters" class="filter-tabs" role="tablist" aria-label="Filter wire events">
+              <button type="button" class="filter-tab is-active" data-filter="ALL" role="tab" aria-selected="true">All</button>
+              <button type="button" class="filter-tab" data-filter="NOSTR" role="tab" aria-selected="false">NOSTR</button>
+              <button type="button" class="filter-tab" data-filter="SDP" role="tab" aria-selected="false">SDP</button>
+              <button type="button" class="filter-tab" data-filter="ICE" role="tab" aria-selected="false">ICE</button>
+              <button type="button" class="filter-tab" data-filter="SCTP" role="tab" aria-selected="false">SCTP</button>
+            </div>
+          </div>
+          <div id="wire-log" class="wire-log mono"></div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- Identity Modal -->
+    <div id="identity-modal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="identity-modal-title">
+        <header class="modal-header">
+          <h2 id="identity-modal-title" class="modal-title">Ephemeral Identity</h2>
+          <button id="identity-modal-close" type="button" class="btn-ghost btn-sm">Close</button>
+        </header>
+        <div class="modal-body">
+          <form id="nick-form" class="modal-field" autocomplete="off">
+            <label for="nick-input" class="field-label">Nickname (unclaimed ~nick#xxxx)</label>
+            <div class="field-row">
+              <input id="nick-input" type="text" class="text-input mono" maxlength="24" required />
+              <button type="submit" class="btn-primary btn-sm">Update</button>
+            </div>
+          </form>
+
+          <div id="modal-claim-field" class="modal-field" hidden>
+            <span class="field-label">Verified GitHub SSH Handle</span>
+            <div class="field-row claim-summary-row">
+              <span id="modal-claim-handle" class="mono verified-text">@user</span>
+              <button id="unclaim-btn" type="button" class="btn-ghost btn-sm">Revoke</button>
+            </div>
+            <code id="modal-claim-sshfp" class="fp-box mono"></code>
+          </div>
+
+          <div class="modal-field">
+            <span class="field-label">Key Algorithm</span>
+            <span id="modal-key-alg" class="mono detail-value">Ed25519 (WebCrypto)</span>
+          </div>
+
+          <div class="modal-field">
+            <span class="field-label">Public Key SHA-256 Fingerprint</span>
+            <code id="modal-full-fp" class="fp-box mono"></code>
+          </div>
+
+          <div class="modal-field">
+            <span class="field-label">Tab Session Peer ID · Nostr Transport Key</span>
+            <code id="modal-peer-id" class="fp-box mono"></code>
+          </div>
+
+          <div class="modal-actions">
+            <button id="copy-fp-btn" type="button" class="btn-ghost btn-sm">Copy Fingerprint</button>
+            <button id="rotate-key-btn" type="button" class="btn-danger btn-sm">Rotate Keypair</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- GitHub SSHSIG Claim Modal -->
+    <div id="claim-modal" class="modal-backdrop" hidden>
+      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="claim-modal-title">
+        <header class="modal-header">
+          <h2 id="claim-modal-title" class="modal-title">Verify GitHub SSH Identity</h2>
+          <button id="claim-modal-close" type="button" class="btn-ghost btn-sm">Close</button>
+        </header>
+        <div class="modal-body">
+          <div class="modal-field">
+            <label for="claim-gh-input" class="field-label">1. GitHub Username</label>
+            <div class="field-row">
+              <input
+                id="claim-gh-input"
+                type="text"
+                class="text-input mono"
+                placeholder="octocat"
+                maxlength="39"
+                autocomplete="off"
+              />
+              <button id="claim-refresh-btn" type="button" class="btn-ghost btn-sm">Generate</button>
+            </div>
+          </div>
+
+          <div class="modal-field">
+            <div class="field-label-row">
+              <span class="field-label">2. Sign session delegation locally (Ed25519 / RSA / ECDSA)</span>
+              <div class="claim-cmd-tools">
+                <div id="claim-keypath-group" class="segmented-toggle mono" role="group" aria-label="SSH private key path">
+                  <button type="button" class="seg-btn is-active" data-keypath="~/.ssh/id_ed25519">id_ed25519</button>
+                  <button type="button" class="seg-btn" data-keypath="~/.ssh/id_rsa">id_rsa</button>
+                </div>
+                <button id="claim-copy-cmd-btn" type="button" class="btn-ghost btn-sm">Copy Command</button>
+              </div>
+            </div>
+            <pre id="claim-cmd-box" class="fp-box cmd-box mono"></pre>
+            <span id="claim-challenge-meta" class="muted-meta mono">Namespace: chat.codin.gg · Valid 7 days · Verified P2P against GitHub /keys &amp; /ssh_signing_keys</span>
+          </div>
+
+          <form id="claim-verify-form" class="modal-field" autocomplete="off">
+            <label for="claim-sig-input" class="field-label">3. Paste OpenSSH SSHSIG output</label>
+            <textarea
+              id="claim-sig-input"
+              class="sig-textarea mono"
+              rows="6"
+              placeholder="-----BEGIN SSH SIGNATURE-----&#10;...&#10;-----END SSH SIGNATURE-----"
+              required
+            ></textarea>
+            <div id="claim-status" class="claim-status mono" aria-live="polite"></div>
+            <div class="modal-actions">
+              <button id="claim-cancel-btn" type="button" class="btn-ghost btn-sm">Cancel</button>
+              <button id="claim-submit-btn" type="submit" class="btn-primary btn-sm">Verify &amp; Claim</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- iOS Safari PWA Install Instructions Modal -->
+    <div id="ios-install-modal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ios-install-title">
+        <header class="modal-header">
+          <h2 id="ios-install-title" class="modal-title">Install chat.codin.gg on iOS</h2>
+          <button id="ios-install-close" type="button" class="btn-ghost btn-sm">Close</button>
+        </header>
+        <div class="modal-body">
+          <p class="ios-guide-copy">
+            1. Tap the <strong>Share</strong> button in the Safari toolbar.<br />
+            2. Scroll down and select <strong>Add to Home Screen</strong>.
+          </p>
+          <div class="modal-actions">
+            <span></span>
+            <button id="ios-install-done" type="button" class="btn-primary btn-sm">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>

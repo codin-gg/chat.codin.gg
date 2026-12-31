@@ -1,0 +1,6 @@
+{
+  "name": "chat.codin.gg",
+  "description": "Zero-dependency peer-to-peer IRC/Slack web client and WebRTC DataChannel signaling relay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
