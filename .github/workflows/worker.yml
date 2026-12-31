@@ -1,0 +1,61 @@
+name: worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cloudflare/**'
+      - 'lib/nostr.js'
+      - 'public/js/schnorr.js'
+      - '.github/workflows/worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy-worker:
+    name: Deploy Nostr Relay Worker to Cloudflare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Cloudflare organization credentials
+        id: cf
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Cloudflare Worker deployment (CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured)."
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.cf.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        if: steps.cf.outputs.enabled == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: Verify linter and unit tests before deploy
+        if: steps.cf.outputs.enabled == 'true'
+        run: |
+          npm run lint
+          npm test
+
+      - name: Deploy nostr.codin.gg Worker & Durable Object
+        if: steps.cf.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: cloudflare
+          command: deploy

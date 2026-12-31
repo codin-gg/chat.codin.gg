@@ -1,61 +1,42 @@
 name: cd
 
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Test & Syntax Gate
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
         with:
-          node-version: lts/*
-
-      - name: Run zero-dependency lint check
-        run: npm run lint
-
-      - name: Run node:test verification suite
-        run: npm test
-
-      - name: Run build check
-        run: npm run build
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
 
   deploy:
-    name: Deploy ./public to GitHub Pages
-    needs: verify
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload ./public static artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: ./public
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+      - id: deployment
         uses: actions/deploy-pages@v5
