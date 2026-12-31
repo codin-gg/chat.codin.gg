@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import net from 'node:net'
 import { describe, it } from 'node:test'
 
+import nostrWorker, { NostrRelayDurableObject } from '../cloudflare/nostr-worker.js'
 import { createNostrRelay } from '../lib/nostr.js'
 import {
   clearRoomEnvelopes,
@@ -25,11 +26,14 @@ import {
   verifyNostrEvent
 } from '../public/js/schnorr.js'
 import {
+  FALLBACK_RELAYS,
   NOSTR_PRESENCE_KIND,
   NOSTR_SIGNAL_KIND,
   decryptRoomSignal,
   encryptRoomSignal,
-  getRoomTopicTag
+  getRoomTopicTag,
+  isStaticRelaylessHost,
+  resolveDefaultRelayList
 } from '../public/js/signaling-nostr.js'
 import {
   hashArrayBufferSha256Async,
@@ -474,5 +478,156 @@ describe('End-to-end encrypted NIP-01 Nostr WebRTC signaling & gossip ring-buffe
     assert.equal(stored[199].id, 'msg_0204')
     assert.equal(await verifyEnvelope(stored[0]), true)
     assert.equal(await verifyEnvelope({ ...stored[0], body: 'tampered' }), false)
+  })
+})
+
+describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper', () => {
+  it('disables local /nostr and enables external relays on chat.codin.gg and *.github.io while keeping /nostr first on localhost and preview hosts', () => {
+    assert.deepEqual(FALLBACK_RELAYS, [
+      'wss://nostr.codin.gg',
+      'wss://nos.lol',
+      'wss://relay.primal.net'
+    ])
+
+    assert.equal(isStaticRelaylessHost('chat.codin.gg'), true)
+    assert.equal(isStaticRelaylessHost('codin-gg.github.io'), true)
+    assert.equal(isStaticRelaylessHost('localhost'), false)
+    assert.equal(isStaticRelaylessHost('ais-dev-abc123.run.app'), false)
+
+    const staticProd = resolveDefaultRelayList({
+      protocol: 'https:',
+      host: 'chat.codin.gg',
+      hostname: 'chat.codin.gg'
+    })
+    assert.equal(staticProd[0].url, 'wss://chat.codin.gg/nostr')
+    assert.equal(staticProd[0].enabled, false)
+    assert.equal(staticProd.filter((r) => !r.isPrimary).every((r) => r.enabled), true)
+
+    const ghPages = resolveDefaultRelayList({
+      protocol: 'https:',
+      host: 'org.github.io',
+      hostname: 'org.github.io'
+    })
+    assert.equal(ghPages[0].enabled, false)
+    assert.equal(ghPages.filter((r) => !r.isPrimary).length, 3)
+    assert.equal(ghPages.filter((r) => !r.isPrimary).every((r) => r.enabled), true)
+
+    const localDev = resolveDefaultRelayList({
+      protocol: 'http:',
+      host: 'localhost:3000',
+      hostname: 'localhost'
+    })
+    assert.equal(localDev[0].url, 'ws://localhost:3000/nostr')
+    assert.equal(localDev[0].enabled, true)
+    assert.equal(localDev.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
+
+    const previewHost = resolveDefaultRelayList({
+      protocol: 'https:',
+      host: 'ais-dev-preview.run.app',
+      hostname: 'ais-dev-preview.run.app'
+    })
+    assert.equal(previewHost[0].url, 'wss://ais-dev-preview.run.app/nostr')
+    assert.equal(previewHost[0].enabled, true)
+  })
+
+  it('serves NIP-11 JSON, monochrome status, and survives WebSocket Hibernation cycles in NostrRelayDurableObject', async () => {
+    const activeSockets = new Set()
+
+    function createHibernatableMockWs () {
+      let attachment = null
+      const sent = []
+      let closedCode = null
+      return {
+        sent,
+        get closedCode () { return closedCode },
+        send (str) {
+          sent.push(JSON.parse(str))
+        },
+        close (code = 1000) {
+          closedCode = code
+          activeSockets.delete(this)
+        },
+        serializeAttachment (val) {
+          attachment = JSON.parse(JSON.stringify(val))
+        },
+        deserializeAttachment () {
+          return attachment ? JSON.parse(JSON.stringify(attachment)) : null
+        },
+        drain () {
+          const copy = [...sent]
+          sent.length = 0
+          return copy
+        }
+      }
+    }
+
+    const ctx = {
+      acceptWebSocket (ws) {
+        activeSockets.add(ws)
+      },
+      getWebSockets () {
+        return [...activeSockets]
+      }
+    }
+
+    let doInstance = new NostrRelayDurableObject(ctx, { RELAY_NAME: 'nostr.codin.gg' })
+    const env = {
+      NOSTR_RELAY: {
+        idFromName (name) { return name },
+        get () { return doInstance }
+      }
+    }
+
+    // 1. NIP-11 metadata response with CORS headers
+    const nip11Res = await nostrWorker.fetch(new Request('https://nostr.codin.gg/', {
+      headers: { Accept: 'application/nostr+json' }
+    }), env)
+    assert.equal(nip11Res.status, 200)
+    assert.equal(nip11Res.headers.get('access-control-allow-origin'), '*')
+    const nip11Body = await nip11Res.json()
+    assert.equal(nip11Body.name, 'nostr.codin.gg')
+    assert.deepEqual(nip11Body.supported_nips, [1, 11, 16, 33])
+
+    // 2. Monochrome status responses (plain text & HTML)
+    const txtRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/'), env)
+    assert.equal(txtRes.status, 200)
+    assert.match(await txtRes.text(), /status: online/)
+
+    const htmlRes = await nostrWorker.fetch(new Request('https://nostr.codin.gg/', {
+      headers: { Accept: 'text/html' }
+    }), env)
+    assert.equal(htmlRes.status, 200)
+    assert.match(await htmlRes.text(), /hibernatable durable object/)
+
+    // 3. Accept two sockets, subscribe wsBob, then simulate DO hibernation & wake-up!
+    const wsAlice = createHibernatableMockWs()
+    const wsBob = createHibernatableMockWs()
+    doInstance.acceptSocket(wsAlice)
+    doInstance.acceptSocket(wsBob)
+
+    const topic = getRoomTopicTag('#lobby')
+    await doInstance.webSocketMessage(wsBob, JSON.stringify([
+      'REQ',
+      'sub-hib',
+      { kinds: [NOSTR_SIGNAL_KIND], '#t': [topic] }
+    ]))
+    assert.deepEqual(wsBob.drain(), [['EOSE', 'sub-hib']])
+
+    // Simulate Cloudflare evicting the Durable Object from memory and waking a fresh instance
+    doInstance = new NostrRelayDurableObject(ctx, { RELAY_NAME: 'nostr.codin.gg' })
+
+    const aliceSk = generateSecretKey()
+    const ephEv = finalizeNostrEvent({
+      kind: NOSTR_SIGNAL_KIND,
+      tags: [['t', topic]],
+      content: 'post-hibernation-offer'
+    }, aliceSk)
+
+    await doInstance.webSocketMessage(wsAlice, JSON.stringify(['EVENT', ephEv]))
+    assert.deepEqual(wsAlice.drain(), [['OK', ephEv.id, true, '']])
+    assert.deepEqual(wsBob.drain(), [['EVENT', 'sub-hib', ephEv]])
+
+    await doInstance.webSocketClose(wsBob, 1000, 'Normal Closure', true)
+    assert.equal(wsBob.closedCode, 1000)
   })
 })

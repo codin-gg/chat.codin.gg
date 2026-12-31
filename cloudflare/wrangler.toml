@@ -1,0 +1,21 @@
+name = "nostr-codin-gg"
+main = "nostr-worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+routes = [
+  { pattern = "nostr.codin.gg", custom_domain = true }
+]
+
+[vars]
+RELAY_NAME = "nostr.codin.gg"
+RELAY_SOFTWARE = "https://chat.codin.gg"
+
+[durable_objects]
+bindings = [
+  { name = "NOSTR_RELAY", class_name = "NostrRelayDurableObject" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NostrRelayDurableObject"]

@@ -14,7 +14,8 @@ const MAX_SEEN_EVENT_IDS = 4096
 
 export const FALLBACK_RELAYS = [
   'wss://nostr.codin.gg',
-  'wss://nos.lol'
+  'wss://nos.lol',
+  'wss://relay.primal.net'
 ]
 
 const textEncoder = new TextEncoder()
@@ -120,24 +121,64 @@ export function getOrCreateSessionNostrKeys (forceRotate = false) {
   }
 }
 
-function getDefaultPrimaryRelayUrl () {
-  if (typeof window === 'undefined' || !window.location) return null
-  const { protocol, host, hostname } = window.location
-  if (protocol !== 'http:' && protocol !== 'https:') return null
-  if (hostname.endsWith('.github.io')) return null
-  const wsProto = protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${wsProto}//${host}/nostr`
+export function isStaticRelaylessHost (hostname) {
+  if (!hostname || typeof hostname !== 'string') return true
+  const lower = hostname.toLowerCase()
+  return (
+    lower === 'chat.codin.gg' ||
+    lower.endsWith('.github.io') ||
+    lower.endsWith('.pages.dev')
+  )
 }
 
-function loadRelayPrefs (primaryUrl) {
+export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
   const defaults = []
-  if (primaryUrl) {
-    defaults.push({ url: primaryUrl, enabled: true, isPrimary: true })
+
+  if (explicitPrimaryUrl !== undefined) {
+    const hasPrimary = Boolean(explicitPrimaryUrl)
+    if (hasPrimary) {
+      defaults.push({ url: explicitPrimaryUrl, enabled: true, isPrimary: true })
+    }
+    for (const url of FALLBACK_RELAYS) {
+      defaults.push({ url, enabled: !hasPrimary, isPrimary: false })
+    }
+    return defaults
   }
-  const isStaticHost = !primaryUrl
+
+  const loc = locationLike !== undefined
+    ? locationLike
+    : (typeof window !== 'undefined' ? window.location : null)
+
+  if (!loc || (loc.protocol !== 'http:' && loc.protocol !== 'https:') || !loc.host) {
+    for (const url of FALLBACK_RELAYS) {
+      defaults.push({ url, enabled: true, isPrimary: false })
+    }
+    return defaults
+  }
+
+  const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:'
+  const localRelayUrl = `${wsProto}//${loc.host}/nostr`
+  const isStaticHost = isStaticRelaylessHost(loc.hostname)
+
+  defaults.push({
+    url: localRelayUrl,
+    enabled: !isStaticHost,
+    isPrimary: true
+  })
+
   for (const url of FALLBACK_RELAYS) {
-    defaults.push({ url, enabled: isStaticHost, isPrimary: false })
+    defaults.push({
+      url,
+      enabled: isStaticHost,
+      isPrimary: false
+    })
   }
+
+  return defaults
+}
+
+function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
+  const defaults = resolveDefaultRelayList(locationLike, explicitPrimaryUrl)
 
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(RELAY_CONFIG_STORAGE_KEY) : null
@@ -146,7 +187,7 @@ function loadRelayPrefs (primaryUrl) {
     if (!saved || typeof saved !== 'object') return defaults
 
     for (const item of defaults) {
-      if (!item.isPrimary && typeof saved[item.url] === 'boolean') {
+      if (typeof saved[item.url] === 'boolean') {
         item.enabled = saved[item.url]
       }
     }
@@ -180,7 +221,7 @@ function saveRelayPrefs (relays) {
     for (const r of relays) {
       if (r.isCustom) {
         map.custom.push({ url: r.url, enabled: r.enabled })
-      } else if (!r.isPrimary) {
+      } else {
         map[r.url] = r.enabled
       }
     }
@@ -198,8 +239,7 @@ export class NostrSignalingPool extends EventTarget {
     this.pubkey = keys.pubkey
     this.destroyed = false
 
-    const primaryUrl = options.primaryUrl !== undefined ? options.primaryUrl : getDefaultPrimaryRelayUrl()
-    const initialConfigs = options.relays || loadRelayPrefs(primaryUrl)
+    const initialConfigs = options.relays || loadRelayPrefs(options.primaryUrl, options.location)
 
     /** @type {Map<string, object>} */
     this.relays = new Map()
@@ -464,15 +504,16 @@ export class NostrSignalingPool extends EventTarget {
         summary: `Relay closed: ${relay.url}`
       })
 
-      // If primary /nostr failed on initial boot (e.g. static GitHub Pages host), auto-enable fallback relay
+      // If primary /nostr failed on initial boot (e.g. unexpected static host), auto-enable external fallback relays
       if (relay.isPrimary && !this.primaryEverConnected && !this.autoFallbackTriggered) {
         this.autoFallbackTriggered = true
         const anyOtherEnabled = [...this.relays.values()].some((r) => !r.isPrimary && r.enabled)
         if (!anyOtherEnabled) {
-          const firstFallback = [...this.relays.values()].find((r) => !r.isPrimary)
-          if (firstFallback) {
-            firstFallback.enabled = true
-            this.#connectSingleRelay(firstFallback)
+          for (const fallback of this.relays.values()) {
+            if (!fallback.isPrimary && !fallback.isCustom) {
+              fallback.enabled = true
+              this.#connectSingleRelay(fallback)
+            }
           }
         }
       }

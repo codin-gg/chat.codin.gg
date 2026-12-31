@@ -1871,7 +1871,8 @@ function bindDomEvents () {
   })
 
   els.copyInviteBtn.addEventListener('click', async () => {
-    const shareUrl = `${window.location.origin}/${state.activeRoom}`
+    const baseUrl = window.location.href.split('#')[0]
+    const shareUrl = `${baseUrl}${state.activeRoom}`
     try {
       await navigator.clipboard.writeText(shareUrl)
       els.copyInviteBtn.textContent = 'Copied link'

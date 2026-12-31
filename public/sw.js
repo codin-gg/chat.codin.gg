@@ -1,11 +1,15 @@
-const CACHE_NAME = 'chat-codin-gg-v2'
+const CACHE_NAME = 'chat-codin-gg-v3'
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './style.css',
   './manifest.webmanifest',
+  './apple-touch-icon.png',
   './icons/icon.svg',
   './icons/icon-maskable.svg',
+  './icons/pwa-192x192.png',
+  './icons/pwa-512x512.png',
+  './icons/pwa-maskable-512x512.png',
   './js/app.js',
   './js/mesh.js',
   './js/signaling-nostr.js',
@@ -44,7 +48,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
-  if (url.pathname.startsWith('/api/') || url.pathname === '/nostr' || url.pathname === '/ws') {
+  if (
+    url.pathname.includes('/api/') ||
+    url.pathname.endsWith('/nostr') ||
+    url.pathname.endsWith('/ws')
+  ) {
     return
   }
   if ((request.headers.get('accept') || '').includes('application/nostr+json')) {
