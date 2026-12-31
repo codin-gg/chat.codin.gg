@@ -272,11 +272,12 @@ export function attachGgDoneBot (peerNode, options = {}) {
 }
 
 function parseCliArgs (argv) {
+  const env = process.env
   const relays = []
   const rooms = []
-  let keyFile
-  let sshsigFile
-  let snapshotFile
+  let keyFile = env['GG_DONE_KEY_FILE'] || undefined
+  let sshsigFile = env['GG_DONE_SSHSIG_FILE'] || undefined
+  let snapshotFile = env['GG_DONE_SNAPSHOT_FILE'] || undefined
   let nick = 'gg-done'
 
   for (let i = 0; i < argv.length; i++) {
@@ -296,9 +297,14 @@ function parseCliArgs (argv) {
     }
   }
 
+  const rawEnvRelays = env['NOSTR_RELAYS']
+  const fallbackRelays = rawEnvRelays
+    ? rawEnvRelays.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined
+
   return {
     nick,
-    relays: relays.length > 0 ? relays : undefined,
+    relays: relays.length > 0 ? relays : fallbackRelays,
     rooms: rooms.length > 0 ? rooms : [...DEFAULT_NODE_ROOMS],
     keyFile,
     sshsigFile,

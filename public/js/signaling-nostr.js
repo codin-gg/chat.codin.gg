@@ -8,7 +8,7 @@ const ROOM_TAG_PREFIX = 'chat.codin.gg:'
 const ROOM_KEY_PREFIX = 'chat.codin.gg:room-key:'
 const HKDF_SALT = 'chat.codin.gg:nostr-signal:v1'
 const HKDF_INFO = 'aes-256-gcm'
-const RELAY_CONFIG_STORAGE_KEY = 'chat.codin.gg:relays:v1'
+const RELAY_CONFIG_STORAGE_KEY = 'chat.codin.gg:relays:v2'
 const SESSION_NOSTR_SECKEY = 'chat.codin.gg:nostr-seckey:v1'
 const MAX_SEEN_EVENT_IDS = 4096
 
@@ -122,13 +122,9 @@ export function getOrCreateSessionNostrKeys (forceRotate = false) {
 }
 
 export function isStaticRelaylessHost (hostname) {
-  if (!hostname || typeof hostname !== 'string') return true
+  if (!hostname || typeof hostname !== 'string') return false
   const lower = hostname.toLowerCase()
-  return (
-    lower === 'chat.codin.gg' ||
-    lower.endsWith('.github.io') ||
-    lower.endsWith('.pages.dev')
-  )
+  return lower === 'chat.codin.gg' || lower.endsWith('.github.io')
 }
 
 export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
@@ -149,15 +145,23 @@ export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
     ? locationLike
     : (typeof window !== 'undefined' ? window.location : null)
 
-  if (!loc || (loc.protocol !== 'http:' && loc.protocol !== 'https:') || !loc.host) {
+  const hasHttpOrigin = Boolean(
+    loc &&
+    ((typeof loc.origin === 'string' && /^https?:\/\//i.test(loc.origin)) ||
+      ((loc.protocol === 'http:' || loc.protocol === 'https:') && loc.host))
+  )
+
+  if (!hasHttpOrigin) {
     for (const url of FALLBACK_RELAYS) {
       defaults.push({ url, enabled: true, isPrimary: false })
     }
     return defaults
   }
 
-  const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:'
-  const localRelayUrl = `${wsProto}//${loc.host}/nostr`
+  const wsOrigin = typeof loc.origin === 'string' && /^https?:\/\//i.test(loc.origin)
+    ? loc.origin.replace(/^http/i, 'ws')
+    : `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}`
+  const localRelayUrl = `${wsOrigin}/nostr`
   const isStaticHost = isStaticRelaylessHost(loc.hostname)
 
   defaults.push({
@@ -187,7 +191,7 @@ function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
     if (!saved || typeof saved !== 'object') return defaults
 
     for (const item of defaults) {
-      if (typeof saved[item.url] === 'boolean') {
+      if (!item.isPrimary && typeof saved[item.url] === 'boolean') {
         item.enabled = saved[item.url]
       }
     }
@@ -221,7 +225,7 @@ function saveRelayPrefs (relays) {
     for (const r of relays) {
       if (r.isCustom) {
         map.custom.push({ url: r.url, enabled: r.enabled })
-      } else {
+      } else if (!r.isPrimary) {
         map[r.url] = r.enabled
       }
     }

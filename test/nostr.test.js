@@ -492,6 +492,8 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     assert.equal(isStaticRelaylessHost('chat.codin.gg'), true)
     assert.equal(isStaticRelaylessHost('codin-gg.github.io'), true)
     assert.equal(isStaticRelaylessHost('localhost'), false)
+    assert.equal(isStaticRelaylessHost('ais-dev-abc123.usercontent.goog'), false)
+    assert.equal(isStaticRelaylessHost('preview.ai.studio'), false)
     assert.equal(isStaticRelaylessHost('ais-dev-abc123.run.app'), false)
 
     const staticProd = resolveDefaultRelayList({
@@ -520,6 +522,16 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     assert.equal(localDev[0].url, 'ws://localhost:3000/nostr')
     assert.equal(localDev[0].enabled, true)
     assert.equal(localDev.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
+
+    const userContentPreview = resolveDefaultRelayList({
+      origin: 'https://ais-dev-xyz.usercontent.goog',
+      protocol: 'https:',
+      host: 'ais-dev-xyz.usercontent.goog',
+      hostname: 'ais-dev-xyz.usercontent.goog'
+    })
+    assert.equal(userContentPreview[0].url, 'wss://ais-dev-xyz.usercontent.goog/nostr')
+    assert.equal(userContentPreview[0].enabled, true)
+    assert.equal(userContentPreview.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
 
     const previewHost = resolveDefaultRelayList({
       protocol: 'https:',

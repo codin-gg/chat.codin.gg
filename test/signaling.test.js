@@ -290,6 +290,11 @@ describe('chat.codin.gg HTTP static, NIP-11, PWA assets, and security headers', 
       assert.equal(appleIcon.statusCode, 200)
       assert.equal(appleIcon.headers['content-type'], 'image/png')
 
+      const faviconSvg = await httpGet(port, '/favicon.svg')
+      assert.equal(faviconSvg.statusCode, 200)
+      assert.equal(faviconSvg.headers['content-type'], 'image/svg+xml')
+      assert.match(faviconSvg.body, /hood-clip/)
+
       const traversal = await httpGet(port, '/%2e%2e/server.js')
       assert.equal(traversal.statusCode, 403)
     } finally {
