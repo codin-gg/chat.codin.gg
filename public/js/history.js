@@ -86,10 +86,12 @@ export async function loadRoomEnvelopes (room, limit = MAX_ROOM_HISTORY) {
 
 export async function saveRoomEnvelope (room, envelope) {
   if (!room || !envelope || typeof envelope.id !== 'string') return
-  saveMemoryEnvelope(room, envelope)
 
   const db = await openHistoryDb()
-  if (!db) return
+  if (!db) {
+    saveMemoryEnvelope(room, envelope)
+    return
+  }
 
   await new Promise((resolve) => {
     try {

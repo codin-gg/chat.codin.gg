@@ -229,6 +229,7 @@ describe('Pure JS BigInt secp256k1 + BIP-340 Schnorr & NIP-01 Event IDs', () => 
     const hashed = await hashArrayBufferSha256Async(sampleBytes)
     const expectedHex = crypto.createHash('sha256').update('webrtc-sctp-16kib-chunk').digest('hex')
     assert.equal(hashed.sha256, expectedHex)
+    assert.equal(sampleBytes.byteLength, 23)
   })
 })
 
@@ -515,7 +516,13 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     ])
 
     assert.equal(isStaticRelaylessHost('chat.codin.gg'), true)
+    assert.equal(isStaticRelaylessHost('staging.codin.gg'), true)
+    assert.equal(isStaticRelaylessHost('preview.chat.codin.gg'), true)
+    assert.equal(isStaticRelaylessHost('codin.gg'), true)
     assert.equal(isStaticRelaylessHost('codin-gg.github.io'), true)
+    assert.equal(isStaticRelaylessHost('nostr.codin.gg'), false)
+    assert.equal(isStaticRelaylessHost('eu.nostr.codin.gg'), false)
+    assert.equal(isStaticRelaylessHost('relay.codin.gg'), false)
     assert.equal(isStaticRelaylessHost('localhost'), false)
     assert.equal(isStaticRelaylessHost('ais-dev-abc123.usercontent.goog'), false)
     assert.equal(isStaticRelaylessHost('preview.ai.studio'), false)

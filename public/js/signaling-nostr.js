@@ -125,10 +125,17 @@ export function getOrCreateSessionNostrKeys (forceRotate = false) {
   }
 }
 
+const EXPLICIT_CODIN_RELAY_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:nostr|relay)(?:-[a-z0-9-]+)?\.codin\.gg$/
+
 export function isStaticRelaylessHost (hostname) {
   if (!hostname || typeof hostname !== 'string') return false
-  const lower = hostname.toLowerCase()
-  return lower === 'chat.codin.gg' || lower.endsWith('.github.io')
+  const lower = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (!lower) return false
+  if (lower.endsWith('.github.io')) return true
+  if (lower === 'codin.gg' || lower.endsWith('.codin.gg')) {
+    return !EXPLICIT_CODIN_RELAY_HOST_RE.test(lower)
+  }
+  return false
 }
 
 export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {

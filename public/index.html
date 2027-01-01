@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>chat.codin.gg — P2P WebRTC DataChannel Client</title>
     <meta name="description" content="Zero-dependency peer-to-peer IRC/Slack web client and WebRTC DataChannel signaling relay." />
     <meta property="og:title" content="chat.codin.gg" />
@@ -19,7 +19,7 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <div id="app" class="app-shell" data-inspector="open">
+    <div id="app" class="app-shell" data-inspector="closed">
       <!-- Left Sidebar -->
       <aside id="sidebar" class="sidebar" aria-label="Channels and peers">
         <header class="sidebar-header">
@@ -84,8 +84,16 @@
       <main class="main-column">
         <header class="topbar">
           <div class="topbar-left">
-            <button id="mobile-menu-btn" type="button" class="btn-ghost btn-sm mobile-only" aria-label="Toggle sidebar">
-              Channels
+            <button
+              id="mobile-menu-btn"
+              type="button"
+              class="btn-ghost btn-sm mobile-only"
+              aria-label="Toggle sidebar"
+              aria-expanded="false"
+              aria-controls="sidebar"
+            >
+              <span class="label-full">Channels</span>
+              <span class="label-compact" aria-hidden="true">Rooms</span>
             </button>
             <h1 id="active-channel-title" class="channel-heading mono">#lobby</h1>
             <span class="topbar-sep" aria-hidden="true">·</span>
@@ -102,13 +110,15 @@
               aria-pressed="false"
               title="Toggle @mention and /dm notifications (/notify)"
             >
-              Notify
+              <span id="notify-label-full" class="label-full">Notify</span>
+              <span id="notify-label-compact" class="label-compact" aria-hidden="true">Notify</span>
             </button>
             <button id="theme-toggle-btn" type="button" class="btn-ghost btn-sm" aria-label="Toggle color theme">
               Light
             </button>
-            <button id="inspector-toggle-btn" type="button" class="btn-ghost btn-sm" aria-expanded="true" aria-controls="wire-inspector">
-              Inspector
+            <button id="inspector-toggle-btn" type="button" class="btn-ghost btn-sm" aria-expanded="false" aria-controls="wire-inspector">
+              <span class="label-full">Inspector</span>
+              <span class="label-compact" aria-hidden="true">Wire</span>
             </button>
           </div>
         </header>

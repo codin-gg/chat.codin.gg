@@ -279,6 +279,11 @@ describe('chat.codin.gg HTTP static, NIP-11, PWA assets, and security headers', 
       const sw = await httpGet(port, '/sw.js')
       assert.equal(sw.statusCode, 200)
       assert.equal(sw.headers['service-worker-allowed'], '/')
+      assert.match(sw.body, /chat-codin-gg-v6/)
+      assert.doesNotMatch(sw.body, /icons\/icon\.svg/)
+
+      const orphanSvg = await httpGet(port, '/icons/icon.svg')
+      assert.equal(orphanSvg.statusCode, 404)
 
       const pngIcon = await httpGet(port, '/icons/pwa-192x192.png')
       assert.equal(pngIcon.statusCode, 200)

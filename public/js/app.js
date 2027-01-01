@@ -15,6 +15,9 @@ const THEME_STORAGE_KEY = 'chat.codin.gg:theme:v1'
 const NOTIFY_STORAGE_KEY = 'chat.codin.gg:notify:v1'
 const DEFAULT_CHANNELS = ['#lobby', '#general', '#webrtc']
 const DELEGATION_TTL_SECONDS = 7 * 24 * 60 * 60
+const INSPECTOR_OVERLAY_MAX_WIDTH = 1120
+const SIDEBAR_DRAWER_MAX_WIDTH = 960
+const MAX_ROOM_RENDER_ENTRIES = 400
 
 const els = {
   app: document.getElementById('app'),
@@ -39,6 +42,8 @@ const els = {
   activeChannelMeta: document.getElementById('active-channel-meta'),
   pwaInstallBtn: document.getElementById('pwa-install-btn'),
   notifyToggleBtn: document.getElementById('notify-toggle-btn'),
+  notifyLabelFull: document.getElementById('notify-label-full'),
+  notifyLabelCompact: document.getElementById('notify-label-compact'),
   themeToggleBtn: document.getElementById('theme-toggle-btn'),
   inspectorToggleBtn: document.getElementById('inspector-toggle-btn'),
   closeInspectorBtn: document.getElementById('close-inspector-btn'),
@@ -107,9 +112,11 @@ const state = {
   unreadByRoom: new Map(),
   /** @type {Map<string, Map<string, { label: string, timer: number }>>} */
   typingByRoom: new Map(),
-  /** @type {Map<string, { el: HTMLElement, fill: HTMLElement, status: HTMLElement }>} */
+  /** @type {Map<string, { el: HTMLElement, fill: HTMLElement, status: HTMLElement, foot: HTMLElement }>} */
   fileTransferCards: new Map(),
-  objectUrls: [],
+  /** @type {Set<string>} */
+  activeObjectUrls: new Set(),
+  isStreamPinnedToBottom: true,
   wireFilter: 'ALL',
   typingActive: false,
   typingIdleTimer: null,
@@ -166,6 +173,37 @@ function ensureRoomHistory (room) {
   return state.messagesByRoom.get(room)
 }
 
+function cleanupRoomEntryResources (entry) {
+  if (!entry || entry.kind !== 'file' || !entry.file) return
+  if (entry.file.transferId) {
+    state.fileTransferCards.delete(entry.file.transferId)
+  }
+  if (entry.file.objectUrl) {
+    const url = entry.file.objectUrl
+    entry.file.objectUrl = null
+    state.activeObjectUrls.delete(url)
+    try {
+      URL.revokeObjectURL(url)
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+}
+
+function cleanupRoomHistoryResources (room) {
+  const prevHistory = state.messagesByRoom.get(room)
+  if (!prevHistory) return
+  for (const item of prevHistory) {
+    cleanupRoomEntryResources(item)
+  }
+}
+
+function isMessageStreamNearBottom () {
+  const el = els.messageStream
+  if (!el) return true
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) <= 48
+}
+
 function appendRoomEntry (room, entry) {
   const history = ensureRoomHistory(room)
   const idSet = state.entryIdsByRoom.get(room)
@@ -176,15 +214,23 @@ function appendRoomEntry (room, entry) {
     idSet.add(entry.id)
   }
   history.push(entry)
-  if (history.length > 400) {
+  while (history.length > MAX_ROOM_RENDER_ENTRIES) {
     const evicted = history.shift()
     if (evicted?.id) idSet.delete(evicted.id)
+    cleanupRoomEntryResources(evicted)
   }
 
   if (room === state.activeRoom) {
+    const shouldPin = state.isStreamPinnedToBottom || Boolean(entry.isSelf)
     const node = buildMessageNode(entry)
     els.messageStream.appendChild(node)
-    els.messageStream.scrollTop = els.messageStream.scrollHeight
+    while (els.messageStream.childElementCount > MAX_ROOM_RENDER_ENTRIES) {
+      els.messageStream.firstElementChild?.remove()
+    }
+    if (shouldPin) {
+      els.messageStream.scrollTop = els.messageStream.scrollHeight
+      state.isStreamPinnedToBottom = true
+    }
   } else if (entry.kind === 'msg' || entry.kind === 'me' || entry.kind === 'dm' || entry.kind === 'file') {
     const prev = state.unreadByRoom.get(room) || 0
     state.unreadByRoom.set(room, prev + 1)
@@ -204,9 +250,10 @@ function insertRoomEntrySorted (room, entry) {
   }
   history.push(entry)
   history.sort((a, b) => (a.ts || 0) - (b.ts || 0))
-  while (history.length > 400) {
+  while (history.length > MAX_ROOM_RENDER_ENTRIES) {
     const evicted = history.shift()
     if (evicted?.id) idSet.delete(evicted.id)
+    cleanupRoomEntryResources(evicted)
   }
 
   if (room === state.activeRoom) {
@@ -530,12 +577,14 @@ function buildMessageNode (entry) {
 }
 
 function renderActiveStream () {
+  state.fileTransferCards.clear()
   els.messageStream.replaceChildren()
   const history = ensureRoomHistory(state.activeRoom)
   for (const entry of history) {
     els.messageStream.appendChild(buildMessageNode(entry))
   }
   els.messageStream.scrollTop = els.messageStream.scrollHeight
+  state.isStreamPinnedToBottom = true
 }
 
 function renderChannelList () {
@@ -994,6 +1043,7 @@ function switchRoom (rawRoom) {
   }
 
   hydrateRoomFromCache(room)
+  closeMobileSidebar()
 
   renderChannelList()
   renderPeerList()
@@ -1003,7 +1053,12 @@ function switchRoom (rawRoom) {
 
 function renderNotifyButton () {
   if (!els.notifyToggleBtn) return
-  els.notifyToggleBtn.textContent = state.notifyEnabled ? 'Notify ON' : 'Notify'
+  if (els.notifyLabelFull && els.notifyLabelCompact) {
+    els.notifyLabelFull.textContent = state.notifyEnabled ? 'Notify ON' : 'Notify'
+    els.notifyLabelCompact.textContent = state.notifyEnabled ? 'Notify ✓' : 'Notify'
+  } else {
+    els.notifyToggleBtn.textContent = state.notifyEnabled ? 'Notify ON' : 'Notify'
+  }
   els.notifyToggleBtn.classList.toggle('is-active-verified', state.notifyEnabled)
   els.notifyToggleBtn.setAttribute('aria-pressed', String(state.notifyEnabled))
 }
@@ -1285,6 +1340,11 @@ async function handleSlashCommand (raw) {
       }
       const leaving = state.activeRoom
       state.mesh.leaveRoom(leaving)
+      cleanupRoomHistoryResources(leaving)
+      state.messagesByRoom.delete(leaving)
+      state.entryIdsByRoom.delete(leaving)
+      state.loadedCacheRooms.delete(leaving)
+      state.unreadByRoom.delete(leaving)
       const nextRoom = [...state.mesh.joinedRooms][0] || '#lobby'
       switchRoom(nextRoom)
       pushSystemNotice(nextRoom, `Left ${leaving}.`)
@@ -1313,6 +1373,7 @@ async function handleSlashCommand (raw) {
     }
 
     case '/clear': {
+      cleanupRoomHistoryResources(state.activeRoom)
       state.messagesByRoom.set(state.activeRoom, [])
       state.entryIdsByRoom.set(state.activeRoom, new Set())
       await state.mesh.clearCachedRoomHistory(state.activeRoom)
@@ -1445,19 +1506,75 @@ function applyTheme (theme) {
   }
 }
 
+function isInspectorOverlayViewport () {
+  return window.innerWidth <= INSPECTOR_OVERLAY_MAX_WIDTH
+}
+
+function isSidebarDrawerViewport () {
+  return window.innerWidth <= SIDEBAR_DRAWER_MAX_WIDTH
+}
+
+function syncDrawerBackdrop () {
+  const sidebarOverlayOpen = isSidebarDrawerViewport() && els.sidebar.classList.contains('is-open')
+  const inspectorOverlayOpen = isInspectorOverlayViewport() && els.app.dataset.inspector === 'open'
+  els.sidebarBackdrop.hidden = !(sidebarOverlayOpen || inspectorOverlayOpen)
+}
+
 function setInspectorOpen (open) {
+  if (open && isInspectorOverlayViewport()) {
+    els.sidebar.classList.remove('is-open')
+    els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
+  }
   els.app.dataset.inspector = open ? 'open' : 'closed'
   els.inspectorToggleBtn.setAttribute('aria-expanded', String(open))
+  syncDrawerBackdrop()
 }
 
 function openMobileSidebar () {
+  if (isInspectorOverlayViewport() && els.app.dataset.inspector === 'open') {
+    els.app.dataset.inspector = 'closed'
+    els.inspectorToggleBtn.setAttribute('aria-expanded', 'false')
+  }
   els.sidebar.classList.add('is-open')
-  els.sidebarBackdrop.hidden = false
+  els.mobileMenuBtn?.setAttribute('aria-expanded', 'true')
+  syncDrawerBackdrop()
 }
 
 function closeMobileSidebar () {
   els.sidebar.classList.remove('is-open')
-  els.sidebarBackdrop.hidden = true
+  els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
+  syncDrawerBackdrop()
+}
+
+function closeOverlayDrawers () {
+  if (els.sidebar.classList.contains('is-open')) {
+    els.sidebar.classList.remove('is-open')
+    els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
+  }
+  if (isInspectorOverlayViewport() && els.app.dataset.inspector === 'open') {
+    els.app.dataset.inspector = 'closed'
+    els.inspectorToggleBtn.setAttribute('aria-expanded', 'false')
+  }
+  syncDrawerBackdrop()
+}
+
+function syncVisualViewport () {
+  const vv = window.visualViewport
+  const height = vv ? Math.round(vv.height) : window.innerHeight
+  if (height > 0) {
+    document.documentElement.style.setProperty('--app-height', `${height}px`)
+  }
+  if (vv && vv.offsetTop > 0 && window.scrollY !== 0) {
+    window.scrollTo(0, 0)
+  }
+  if (!isSidebarDrawerViewport() && els.sidebar.classList.contains('is-open')) {
+    els.sidebar.classList.remove('is-open')
+    els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
+  }
+  syncDrawerBackdrop()
+  if (state.isStreamPinnedToBottom && els.messageStream) {
+    els.messageStream.scrollTop = els.messageStream.scrollHeight
+  }
 }
 
 function bindMeshEvents (mesh) {
@@ -1664,7 +1781,7 @@ function bindMeshEvents (mesh) {
   mesh.addEventListener('file-complete', ({ detail }) => {
     const room = detail.room || state.activeRoom
     const objectUrl = URL.createObjectURL(detail.blob)
-    state.objectUrls.push(objectUrl)
+    state.activeObjectUrls.add(objectUrl)
 
     const history = ensureRoomHistory(room)
     let entry = history.find((item) => item.kind === 'file' && item.file.transferId === detail.transferId)
@@ -1692,6 +1809,10 @@ function bindMeshEvents (mesh) {
       }
       appendRoomEntry(room, entry)
     } else {
+      if (entry.file.objectUrl && entry.file.objectUrl !== objectUrl) {
+        state.activeObjectUrls.delete(entry.file.objectUrl)
+        try { URL.revokeObjectURL(entry.file.objectUrl) } catch {}
+      }
       entry.file.transferred = detail.size
       entry.file.mime = detail.mime
       entry.file.sha256 = detail.sha256 || null
@@ -1721,6 +1842,10 @@ function bindMeshEvents (mesh) {
 }
 
 function bindDomEvents () {
+  els.messageStream.addEventListener('scroll', () => {
+    state.isStreamPinnedToBottom = isMessageStreamNearBottom()
+  }, { passive: true })
+
   els.composerForm.addEventListener('submit', (event) => {
     event.preventDefault()
     handleSendMessage()
@@ -1887,19 +2012,24 @@ function bindDomEvents () {
   })
 
   els.mobileMenuBtn.addEventListener('click', () => {
-    openMobileSidebar()
+    if (els.sidebar.classList.contains('is-open')) {
+      closeMobileSidebar()
+    } else {
+      openMobileSidebar()
+    }
   })
 
   els.sidebarBackdrop.addEventListener('click', () => {
-    closeMobileSidebar()
+    closeOverlayDrawers()
   })
 
   els.claimOpenBtn.addEventListener('click', () => {
-    openClaimModal()
     closeMobileSidebar()
+    openClaimModal()
   })
 
   els.identityEditBtn.addEventListener('click', () => {
+    closeMobileSidebar()
     renderIdentity()
     els.identityModal.hidden = false
     els.nickInput.focus()
@@ -2063,10 +2193,37 @@ function bindDomEvents () {
 
   window.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
-      if (!els.identityModal.hidden) els.identityModal.hidden = true
-      if (!els.claimModal.hidden) els.claimModal.hidden = true
-      if (!els.iosInstallModal.hidden) els.iosInstallModal.hidden = true
+      let closedModal = false
+      if (!els.identityModal.hidden) {
+        els.identityModal.hidden = true
+        closedModal = true
+      }
+      if (!els.claimModal.hidden) {
+        els.claimModal.hidden = true
+        closedModal = true
+      }
+      if (!els.iosInstallModal.hidden) {
+        els.iosInstallModal.hidden = true
+        closedModal = true
+      }
+      if (!closedModal) {
+        closeOverlayDrawers()
+      }
     }
+  })
+
+  window.addEventListener('resize', syncVisualViewport)
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncVisualViewport)
+    window.visualViewport.addEventListener('scroll', syncVisualViewport)
+  }
+
+  window.addEventListener('pagehide', () => {
+    for (const url of state.activeObjectUrls) {
+      try { URL.revokeObjectURL(url) } catch {}
+    }
+    state.activeObjectUrls.clear()
+    state.fileTransferCards.clear()
   })
 }
 
@@ -2099,7 +2256,8 @@ async function init () {
     try { return localStorage.getItem(THEME_STORAGE_KEY) } catch { return null }
   })()
   applyTheme(savedTheme || 'dark')
-  setInspectorOpen(window.innerWidth >= 1120)
+  syncVisualViewport()
+  setInspectorOpen(window.innerWidth > INSPECTOR_OVERLAY_MAX_WIDTH)
   initPwaAndNotifications()
 
   const identity = await loadOrCreateIdentity()

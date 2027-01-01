@@ -82,24 +82,17 @@ export async function verifyNostrEventAsync (event) {
 }
 
 export async function hashArrayBufferSha256Async (arrayBuffer) {
-  const copy = arrayBuffer.slice(0)
-  const workerPromise = callWorker('file:sha256', { buffer: copy }, [copy])
-  if (workerPromise) {
-    try {
-      return await workerPromise
-    } catch {
-      // Fallback to main thread if worker fails
-    }
-  }
-  const bytes = new Uint8Array(arrayBuffer)
+  const byteLength = arrayBuffer.byteLength
+  const totalChunks = Math.ceil(byteLength / 16384)
   if (globalThis.crypto?.subtle) {
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes)
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', arrayBuffer)
     return {
       sha256: bytesToHex(new Uint8Array(digest)),
-      byteLength: bytes.byteLength,
-      totalChunks: Math.ceil(bytes.byteLength / 16384)
+      byteLength,
+      totalChunks
     }
   }
+  const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer)
   return {
     sha256: bytesToHex(sha256(bytes)),
     byteLength: bytes.byteLength,

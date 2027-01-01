@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chat-codin-gg-v4'
+const CACHE_NAME = 'chat-codin-gg-v6'
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -6,7 +6,6 @@ const PRECACHE_ASSETS = [
   './favicon.svg',
   './manifest.webmanifest',
   './apple-touch-icon.png',
-  './icons/icon.svg',
   './icons/icon-maskable.svg',
   './icons/pwa-192x192.png',
   './icons/pwa-512x512.png',
@@ -60,39 +59,73 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
+  const scopePath = new URL('./', self.location.href).pathname
+  const relPath = url.pathname.startsWith(scopePath)
+    ? url.pathname.slice(scopePath.length)
+    : url.pathname.replace(/^\/+/, '')
+
   // Network-first for HTML navigations so fresh deploys arrive immediately with offline fallback
   if (request.mode === 'navigate' || (request.headers.get('accept') || '').includes('text/html')) {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response && response.ok) {
             const clone = response.clone()
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone))
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone))
+            )
           }
           return response
         })
         .catch(async () => {
           const cached = await caches.match(request)
-          return cached || caches.match('./index.html') || caches.match('./')
+          return cached || (await caches.match('./index.html')) || caches.match('./')
         })
     )
     return
   }
 
-  // Stale-while-revalidate for static JS, CSS, SVG, PNG, and manifest assets
+  // Network-first for ./style.css and ./js/* so new HTML never executes against stale cached JS/CSS
+  if (relPath === 'style.css' || relPath.startsWith('js/')) {
+    event.respondWith(
+      fetch(request, { cache: 'no-cache' })
+        .then((response) => {
+          if (response && response.ok) {
+            const clone = response.clone()
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone))
+            )
+          }
+          return response
+        })
+        .catch(async () => {
+          const cached = await caches.match(request)
+          if (cached) return cached
+          throw new Error(`Offline and uncached: ${request.url}`)
+        })
+    )
+    return
+  }
+
+  // Stale-while-revalidate for static icons, SVGs, PNGs, and manifest assets
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(request)
       const networkFetch = fetch(request)
         .then((response) => {
           if (response && response.ok) {
-            cache.put(request, response.clone())
+            const clone = response.clone()
+            event.waitUntil(cache.put(request, clone))
           }
           return response
         })
         .catch(() => cached)
 
-      return cached || networkFetch
+      if (cached) {
+        event.waitUntil(networkFetch)
+        return cached
+      }
+      return networkFetch
     })
   )
 })
