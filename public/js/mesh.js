@@ -940,6 +940,9 @@ export class PeerMesh extends EventTarget {
           const iceState = peer.pc?.iceConnectionState
           const channelOpen = peer.chatChannel?.readyState === 'open'
           const upgradedToTurnWhileConnecting = !hadTurnBefore && result.relayAvailable && !channelOpen
+          if (upgradedToTurnWhileConnecting) {
+            peer.needsPcRecreateForIceConfig = true
+          }
           if (
             upgradedToTurnWhileConnecting ||
             iceState === 'disconnected' ||

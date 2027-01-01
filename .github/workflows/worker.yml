@@ -62,8 +62,37 @@ jobs:
           workingDirectory: cloudflare
           command: deploy
 
-      - name: Deploy ice.codin.gg WebRTC STUN/TURN Worker
+      - name: Check Cloudflare Realtime TURN secrets
+        id: turn
         if: steps.cf.outputs.enabled == 'true'
+        env:
+          KEY_ID: ${{ secrets.TURN_KEY_ID }}
+          KEY_TOKEN: ${{ secrets.TURN_KEY_API_TOKEN }}
+        run: |
+          if [ -n "$KEY_ID" ] && [ -n "$KEY_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TURN_KEY_ID or TURN_KEY_API_TOKEN not set in GitHub Secrets; deploying ice.codin.gg in STUN-only fallback mode."
+          fi
+
+      - name: Deploy ice.codin.gg WebRTC STUN/TURN Worker (with TURN secrets)
+        if: steps.cf.outputs.enabled == 'true' && steps.turn.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: cloudflare/ice
+          command: deploy
+          secrets: |
+            TURN_KEY_ID
+            TURN_KEY_API_TOKEN
+        env:
+          TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+          TURN_KEY_API_TOKEN: ${{ secrets.TURN_KEY_API_TOKEN }}
+
+      - name: Deploy ice.codin.gg WebRTC STUN/TURN Worker (STUN-only fallback)
+        if: steps.cf.outputs.enabled == 'true' && steps.turn.outputs.enabled != 'true'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

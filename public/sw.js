@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chat-codin-gg-v8'
+const CACHE_NAME = 'chat-codin-gg-v9'
 const PRECACHE_ASSETS = [
   './',
   './index.html',

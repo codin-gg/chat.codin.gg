@@ -2311,6 +2311,10 @@ async function init () {
   renderInspectorRelays()
 
   const initialRoom = normalizeRoomInput(window.location.hash) || '#lobby'
+  await Promise.race([
+    mesh.refreshIceServers({ reason: 'boot' }).catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 1500))
+  ])
   mesh.connect()
   switchRoom(initialRoom)
 }
