@@ -278,12 +278,104 @@ test('core/signaling-nostr: NostrSignalingPool pub/sub, secret rooms, fallback, 
   poolB.destroy()
 })
 
+function saveGlobalProp (name) {
+  return Object.getOwnPropertyDescriptor(globalThis, name)
+}
+
+function setGlobalProp (name, value) {
+  Object.defineProperty(globalThis, name, {
+    value,
+    configurable: true,
+    writable: true
+  })
+}
+
+function restoreGlobalProp (name, desc) {
+  if (desc) {
+    Object.defineProperty(globalThis, name, desc)
+  } else {
+    delete globalThis[name]
+  }
+}
+
+test('core/signaling-nostr: Node 25+ experimental Web Storage getters are never triggered in headless mode', async (t) => {
+  const prevWinDesc = saveGlobalProp('window')
+  const prevDocDesc = saveGlobalProp('document')
+  const prevLocalDesc = saveGlobalProp('localStorage')
+  const prevSessionDesc = saveGlobalProp('sessionStorage')
+
+  delete globalThis.window
+  delete globalThis.document
+
+  let localGetterCalls = 0
+  const sharedNodeSessionMap = new Map()
+  const sharedNodeSessionStorage = {
+    getItem: (k) => (sharedNodeSessionMap.has(k) ? sharedNodeSessionMap.get(k) : null),
+    setItem: (k, v) => sharedNodeSessionMap.set(k, String(v))
+  }
+
+  // Exact Node 25+ shape: configurable getter-only accessors (set: undefined)
+  Object.defineProperty(globalThis, 'localStorage', {
+    get () {
+      localGetterCalls += 1
+      return undefined
+    },
+    configurable: true
+  })
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    get () {
+      return sharedNodeSessionStorage
+    },
+    configurable: true
+  })
+
+  t.after(() => {
+    restoreGlobalProp('window', prevWinDesc)
+    restoreGlobalProp('document', prevDocDesc)
+    restoreGlobalProp('localStorage', prevLocalDesc)
+    restoreGlobalProp('sessionStorage', prevSessionDesc)
+  })
+
+  const hub = new MockRelayHub()
+  const poolA = new NostrSignalingPool({
+    namespace: 'pair.codin.gg',
+    primaryUrl: PRIMARY_PROD_RELAY,
+    wsFactory: (url) => new MockSocket(url, hub)
+  })
+  const poolB = new NostrSignalingPool({
+    namespace: 'pair.codin.gg',
+    primaryUrl: PRIMARY_PROD_RELAY,
+    wsFactory: (url) => new MockSocket(url, hub)
+  })
+
+  assert.equal(localGetterCalls, 0)
+  assert.equal(sharedNodeSessionMap.size, 0)
+  assert.notEqual(poolA.pubkey, poolB.pubkey)
+
+  poolA.subscribeRoom('doc-node25', 'sec')
+  poolB.subscribeRoom('doc-node25', 'sec')
+  poolA.connect()
+  poolB.connect()
+  hub.openAll()
+
+  const received = []
+  poolB.addEventListener('signal', (ev) => received.push(ev.detail))
+  await poolA.publishRoomEphemeral('doc-node25', { type: 'offer', sdp: 'v=0' }, poolB.pubkey)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  assert.equal(received.length, 1)
+  assert.equal(localGetterCalls, 0)
+
+  poolA.destroy()
+  poolB.destroy()
+})
+
 test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and frame guardrails', async (t) => {
-  const prevWin = globalThis.window
-  const prevDoc = globalThis.document
-  const prevNav = globalThis.navigator
-  const prevLocal = globalThis.localStorage
-  const prevSession = globalThis.sessionStorage
+  const prevWinDesc = saveGlobalProp('window')
+  const prevDocDesc = saveGlobalProp('document')
+  const prevNavDesc = saveGlobalProp('navigator')
+  const prevLocalDesc = saveGlobalProp('localStorage')
+  const prevSessionDesc = saveGlobalProp('sessionStorage')
 
   const makeStorage = () => {
     const map = new Map()
@@ -294,25 +386,29 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
     }
   }
 
+  const mockLocal = makeStorage()
+  const mockSession = makeStorage()
   const mockWin = Object.assign(new EventTarget(), {
-    location: { origin: 'https://drop.codin.gg', protocol: 'https:', hostname: 'drop.codin.gg', host: 'drop.codin.gg' }
+    location: { origin: 'https://drop.codin.gg', protocol: 'https:', hostname: 'drop.codin.gg', host: 'drop.codin.gg' },
+    localStorage: mockLocal,
+    sessionStorage: mockSession
   })
   const mockDoc = Object.assign(new EventTarget(), { hidden: false })
   const mockNetConn = new EventTarget()
   const mockNav = { onLine: true, connection: mockNetConn }
 
-  globalThis.localStorage = makeStorage()
-  globalThis.sessionStorage = makeStorage()
-  Object.defineProperty(globalThis, 'window', { value: mockWin, configurable: true, writable: true })
-  Object.defineProperty(globalThis, 'document', { value: mockDoc, configurable: true, writable: true })
-  Object.defineProperty(globalThis, 'navigator', { value: mockNav, configurable: true, writable: true })
+  setGlobalProp('localStorage', mockLocal)
+  setGlobalProp('sessionStorage', mockSession)
+  setGlobalProp('window', mockWin)
+  setGlobalProp('document', mockDoc)
+  setGlobalProp('navigator', mockNav)
 
   t.after(() => {
-    Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true, writable: true })
-    Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true, writable: true })
-    Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true, writable: true })
-    globalThis.localStorage = prevLocal
-    globalThis.sessionStorage = prevSession
+    restoreGlobalProp('window', prevWinDesc)
+    restoreGlobalProp('document', prevDocDesc)
+    restoreGlobalProp('navigator', prevNavDesc)
+    restoreGlobalProp('localStorage', prevLocalDesc)
+    restoreGlobalProp('sessionStorage', prevSessionDesc)
   })
 
   // Session storage persistence
@@ -321,7 +417,7 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
   assert.equal(k1.seckey, k2.seckey)
 
   // Pre-seed localStorage relay prefs (including valid custom & blocked legacy /nostr static URL)
-  globalThis.localStorage.setItem('drop.codin.gg:relays:v3', JSON.stringify({
+  mockLocal.setItem('drop.codin.gg:relays:v3', JSON.stringify({
     'wss://nos.lol': true,
     custom: [
       { url: 'wss://relay.damus.io', enabled: true },
@@ -456,10 +552,12 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
   assert.equal(await pool.publishRoomEphemeral('r1', { ping: 1 }), false)
 
   // Storage throwing / malformed JSON in loadRelayPrefs handled gracefully
-  globalThis.localStorage = {
+  const badLocal = {
     getItem () { return '{malformed-json' },
     setItem () { throw new Error('quota') }
   }
+  mockWin.localStorage = badLocal
+  setGlobalProp('localStorage', badLocal)
   const badJsonPool = new NostrSignalingPool({ wsFactory: (url) => new MockSocket(url, hub) })
   badJsonPool.connect()
   hub.openAll()
@@ -468,12 +566,21 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
   mockNav.onLine = true
   badJsonPool.destroy()
 
-  globalThis.sessionStorage = {
+  const badSession = {
     getItem () { throw new Error('denied') },
     setItem () { throw new Error('denied') }
   }
+  mockWin.sessionStorage = badSession
+  setGlobalProp('sessionStorage', badSession)
   const fallbackKeys = getOrCreateSessionNostrKeys(false, 'drop.codin.gg')
   assert.equal(fallbackKeys.pubkey.length, 64)
+
+  // Safari/iframe SecurityError when accessing window.sessionStorage getter itself
+  Object.defineProperty(mockWin, 'sessionStorage', {
+    get () { throw new Error('SecurityError') },
+    configurable: true
+  })
+  assert.equal(getOrCreateSessionNostrKeys(false, 'drop.codin.gg').pubkey.length, 64)
 
   const hub2 = new MockRelayHub()
   const offlinePool = new NostrSignalingPool({
@@ -546,14 +653,16 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
   offlinePool.connect() // destroyed no-op
 
   // Non-object JSON in localStorage + headless non-DOM environment without global WebSocket
-  globalThis.localStorage = {
+  const nullLocal = {
     getItem () { return 'null' },
     setItem () {}
   }
+  mockWin.localStorage = nullLocal
+  setGlobalProp('localStorage', nullLocal)
   const loadedNullPool = new NostrSignalingPool({ wsFactory: (url) => new MockSocket(url, hub2) })
   loadedNullPool.destroy()
 
-  const prevWs = globalThis.WebSocket
+  const prevWsDesc = saveGlobalProp('WebSocket')
   delete globalThis.WebSocket
   delete globalThis.window
   delete globalThis.document
@@ -566,7 +675,7 @@ test('core/signaling-nostr: browser storage, offline/5G/visibility hooks, and fr
     noWsPool.connect()
     noWsPool.destroy()
   } finally {
-    globalThis.WebSocket = prevWs
+    restoreGlobalProp('WebSocket', prevWsDesc)
   }
 
   pool.destroy()

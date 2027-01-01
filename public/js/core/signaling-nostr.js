@@ -122,11 +122,24 @@ export async function decryptRoomSignal (room, content, namespace = DEFAULT_SIGN
   }
 }
 
+function getBrowserStorage (kind) {
+  if (!globalThis.window || !globalThis.document) return null
+  try {
+    const storage = globalThis.window[kind] || globalThis[kind]
+    return storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function'
+      ? storage
+      : null
+  } catch {
+    return null
+  }
+}
+
 export function getOrCreateSessionNostrKeys (forceRotate = false, namespace = DEFAULT_SIGNAL_NAMESPACE) {
   const storageKey = `${resolveNamespace(namespace)}:nostr-seckey:v1`
+  const sessionStore = getBrowserStorage('sessionStorage')
   try {
-    if (!forceRotate && typeof globalThis.sessionStorage !== 'undefined') {
-      const stored = globalThis.sessionStorage.getItem(storageKey)
+    if (!forceRotate && sessionStore) {
+      const stored = sessionStore.getItem(storageKey)
       if (stored && /^[0-9a-f]{64}$/.test(stored)) {
         return {
           seckey: stored,
@@ -140,8 +153,8 @@ export function getOrCreateSessionNostrKeys (forceRotate = false, namespace = DE
 
   const seckey = generateSecretKey()
   try {
-    if (typeof globalThis.sessionStorage !== 'undefined') {
-      globalThis.sessionStorage.setItem(storageKey, seckey)
+    if (sessionStore) {
+      sessionStore.setItem(storageKey, seckey)
     }
   } catch {
     // Ignore
@@ -355,11 +368,10 @@ function isAllowedSavedCustomRelayUrl (url, locationLike) {
 function loadRelayPrefs (explicitPrimaryUrl, locationLike, namespace) {
   const defaults = resolveDefaultRelayList(locationLike, explicitPrimaryUrl)
   const storageKey = `${resolveNamespace(namespace)}:relays:v3`
+  const localStore = getBrowserStorage('localStorage')
 
   try {
-    const raw = typeof globalThis.localStorage !== 'undefined'
-      ? globalThis.localStorage.getItem(storageKey)
-      : null
+    const raw = localStore ? localStore.getItem(storageKey) : null
     if (!raw) return defaults
     const saved = JSON.parse(raw)
     if (!saved || typeof saved !== 'object') return defaults
@@ -396,8 +408,9 @@ function loadRelayPrefs (explicitPrimaryUrl, locationLike, namespace) {
 
 function saveRelayPrefs (relays, namespace) {
   const storageKey = `${resolveNamespace(namespace)}:relays:v3`
+  const localStore = getBrowserStorage('localStorage')
   try {
-    if (typeof globalThis.localStorage === 'undefined') return
+    if (!localStore) return
     const map = { custom: [] }
     for (const r of relays) {
       if (r.isCustom) {
@@ -406,7 +419,7 @@ function saveRelayPrefs (relays, namespace) {
         map[r.url] = r.enabled
       }
     }
-    globalThis.localStorage.setItem(storageKey, JSON.stringify(map))
+    localStore.setItem(storageKey, JSON.stringify(map))
   } catch {
     // Ignore
   }

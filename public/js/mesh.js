@@ -267,16 +267,29 @@ async function buildAndStoreNonExtractableKeyRecord (alg, spkiBytes, pkcs8Bytes)
   return { publicKey, privateKey, spkiB64 }
 }
 
+function getBrowserStorage (kind) {
+  if (!globalThis.window || !globalThis.document) return null
+  try {
+    const storage = globalThis.window[kind] || globalThis[kind]
+    return storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function'
+      ? storage
+      : null
+  } catch {
+    return null
+  }
+}
+
 function writePublicIdentityMetadata (record) {
   try {
-    if (typeof localStorage !== 'undefined') {
+    const localStore = getBrowserStorage('localStorage')
+    if (localStore) {
       const cleanRecord = {
         nick: record.nick,
         alg: record.alg,
         spki: record.spki,
         createdAt: record.createdAt || Date.now()
       }
-      localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(cleanRecord))
+      localStore.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(cleanRecord))
     }
   } catch {
     // Ignore storage quota or private mode
@@ -300,8 +313,9 @@ async function buildIdentityObject ({ nick, alg, spkiBytes, spkiB64, publicKey, 
 
 export async function loadOrCreateIdentity () {
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
+    const localStore = getBrowserStorage('localStorage')
+    if (localStore) {
+      const raw = localStore.getItem(IDENTITY_STORAGE_KEY)
       if (raw) {
         const parsed = JSON.parse(raw)
         if (parsed && parsed.spki && parsed.alg) {
@@ -562,13 +576,14 @@ export async function importEncryptedIdentityBackup (bundleInput, passphrase) {
 
 export function persistIdentityNick (nick) {
   try {
-    if (typeof localStorage === 'undefined') return
-    const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
+    const localStore = getBrowserStorage('localStorage')
+    if (!localStore) return
+    const raw = localStore.getItem(IDENTITY_STORAGE_KEY)
     if (!raw) return
     const parsed = JSON.parse(raw)
     delete parsed.pkcs8
     parsed.nick = nick
-    localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(parsed))
+    localStore.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(parsed))
   } catch {
     // Ignore storage error
   }
@@ -577,15 +592,16 @@ export function persistIdentityNick (nick) {
 export function loadStoredDelegation (identity) {
   if (!identity || !identity.sessionPubkeyHex) return null
   try {
-    if (typeof localStorage === 'undefined') return null
-    const raw = localStorage.getItem(DELEGATION_STORAGE_KEY)
+    const localStore = getBrowserStorage('localStorage')
+    if (!localStore) return null
+    const raw = localStore.getItem(DELEGATION_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
     if (!parsed || !parsed.ghUser || !parsed.challenge || !parsed.sshsig) return null
 
     const challengeInfo = parseDelegationChallenge(parsed.challenge)
     if (!challengeInfo) {
-      localStorage.removeItem(DELEGATION_STORAGE_KEY)
+      localStore.removeItem(DELEGATION_STORAGE_KEY)
       return null
     }
     const nowSec = Math.floor(Date.now() / 1000)
@@ -594,7 +610,7 @@ export function loadStoredDelegation (identity) {
       challengeInfo.ghUser !== parsed.ghUser.toLowerCase() ||
       nowSec > challengeInfo.exp
     ) {
-      localStorage.removeItem(DELEGATION_STORAGE_KEY)
+      localStore.removeItem(DELEGATION_STORAGE_KEY)
       return null
     }
     return {
@@ -612,8 +628,9 @@ export function loadStoredDelegation (identity) {
 
 export function saveStoredDelegation (delegation) {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(DELEGATION_STORAGE_KEY, JSON.stringify(delegation))
+    const localStore = getBrowserStorage('localStorage')
+    if (localStore) {
+      localStore.setItem(DELEGATION_STORAGE_KEY, JSON.stringify(delegation))
     }
   } catch {
     // Ignore storage error
@@ -622,8 +639,9 @@ export function saveStoredDelegation (delegation) {
 
 export function clearStoredDelegation () {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(DELEGATION_STORAGE_KEY)
+    const localStore = getBrowserStorage('localStorage')
+    if (localStore) {
+      localStore.removeItem(DELEGATION_STORAGE_KEY)
     }
   } catch {
     // Ignore storage error
@@ -632,15 +650,16 @@ export function clearStoredDelegation () {
 
 function getOrCreateSessionPeerId (fingerprint, forceRotate = false) {
   try {
-    if (!forceRotate && typeof sessionStorage !== 'undefined') {
-      const existing = sessionStorage.getItem(SESSION_PEER_ID_KEY)
+    const sessionStore = getBrowserStorage('sessionStorage')
+    if (!forceRotate && sessionStore) {
+      const existing = sessionStore.getItem(SESSION_PEER_ID_KEY)
       if (existing && /^[a-zA-Z0-9_-]{8,48}$/.test(existing)) {
         return existing
       }
     }
     const created = `p_${fingerprint}_${randomHex(6)}`
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(SESSION_PEER_ID_KEY, created)
+    if (sessionStore) {
+      sessionStore.setItem(SESSION_PEER_ID_KEY, created)
     }
     return created
   } catch {
@@ -959,8 +978,9 @@ export class PeerMesh extends EventTarget {
       return options.iceTransportPolicy
     }
     try {
-      if (typeof localStorage !== 'undefined') {
-        const saved = localStorage.getItem(ICE_TRANSPORT_POLICY_KEY)
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
+        const saved = localStore.getItem(ICE_TRANSPORT_POLICY_KEY)
         if (saved === 'relay' || saved === 'all') return saved
       }
     } catch {}
@@ -980,8 +1000,9 @@ export class PeerMesh extends EventTarget {
     const changed = this.iceTransportPolicy !== next
     this.iceTransportPolicy = next
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(ICE_TRANSPORT_POLICY_KEY, next)
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
+        localStore.setItem(ICE_TRANSPORT_POLICY_KEY, next)
       }
     } catch {}
 
@@ -1005,8 +1026,9 @@ export class PeerMesh extends EventTarget {
   #loadInitialBlockedPeers () {
     const map = new Map()
     try {
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(BLOCKED_PEERS_STORAGE_KEY)
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
+        const raw = localStore.getItem(BLOCKED_PEERS_STORAGE_KEY)
         if (raw) {
           const list = JSON.parse(raw)
           if (Array.isArray(list)) {
@@ -1024,8 +1046,9 @@ export class PeerMesh extends EventTarget {
 
   #persistBlockedPeers () {
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(BLOCKED_PEERS_STORAGE_KEY, JSON.stringify([...this.blockedPeers.values()]))
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
+        localStore.setItem(BLOCKED_PEERS_STORAGE_KEY, JSON.stringify([...this.blockedPeers.values()]))
       }
     } catch {}
   }
@@ -1144,8 +1167,9 @@ export class PeerMesh extends EventTarget {
   #loadInitialPrivateRooms () {
     const map = new Map()
     try {
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(PRIVATE_ROOMS_STORAGE_KEY)
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
+        const raw = localStore.getItem(PRIVATE_ROOMS_STORAGE_KEY)
         if (raw) {
           const list = JSON.parse(raw)
           if (Array.isArray(list)) {
@@ -1172,7 +1196,8 @@ export class PeerMesh extends EventTarget {
 
   #persistPrivateRooms () {
     try {
-      if (typeof localStorage !== 'undefined') {
+      const localStore = getBrowserStorage('localStorage')
+      if (localStore) {
         const serialized = [...this.privateRooms.values()].map((info) => ({
           room: info.room,
           creatorPubkey: info.creatorPubkey,
@@ -1183,7 +1208,7 @@ export class PeerMesh extends EventTarget {
           memberHandles: info.memberHandles,
           aclEnv: info.aclEnv
         }))
-        localStorage.setItem(PRIVATE_ROOMS_STORAGE_KEY, JSON.stringify(serialized))
+        localStore.setItem(PRIVATE_ROOMS_STORAGE_KEY, JSON.stringify(serialized))
       }
     } catch {}
   }
@@ -1329,9 +1354,8 @@ export class PeerMesh extends EventTarget {
     }
     if (typeof window !== 'undefined' && !options.rtcFactory) {
       try {
-        const saved = typeof localStorage !== 'undefined'
-          ? localStorage.getItem(ICE_ENDPOINT_STORAGE_KEY)
-          : null
+        const localStore = getBrowserStorage('localStorage')
+        const saved = localStore ? localStore.getItem(ICE_ENDPOINT_STORAGE_KEY) : null
         if (saved && /^https?:\/\/[^\s]+$/i.test(saved.trim())) {
           return saved.trim()
         }
