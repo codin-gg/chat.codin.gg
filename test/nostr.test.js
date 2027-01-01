@@ -3,8 +3,12 @@ import crypto from 'node:crypto'
 import net from 'node:net'
 import { describe, it } from 'node:test'
 
-import iceWorker, { isAllowedIceOrigin } from '../cloudflare/ice/worker.js'
-import nostrWorker, { NostrRelayDurableObject } from '../cloudflare/nostr-worker.js'
+import iceWorker, {
+  hasValidIceBearerToken,
+  isAllowedIceOrigin,
+  isAllowedIceRequest
+} from '../cloudflare/ice/worker.js'
+import nostrWorker, { NostrRelayDurableObject } from '../cloudflare/nostr/worker.js'
 import { createNostrRelay } from '../lib/nostr.js'
 import {
   clearRoomEnvelopes,
@@ -1294,12 +1298,37 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
   })
 
   it('mints short-lived Cloudflare TURN credentials on ice.codin.gg, enforces Origin + rate limits, filters port 53, and recovers Wi-Fi -> 5G handoff', async () => {
-    // 1. Origin allowlist checks
+    // 1. Strict *.codin.gg Origin + Sec-Fetch-Site + Bearer token checks
     assert.equal(isAllowedIceOrigin('https://chat.codin.gg', {}), true)
     assert.equal(isAllowedIceOrigin('https://codin.gg', {}), true)
-    assert.equal(isAllowedIceOrigin('http://localhost:3000', {}), true)
-    assert.equal(isAllowedIceOrigin('', {}), true)
+    assert.equal(isAllowedIceOrigin('http://chat.codin.gg', {}), false)
+    assert.equal(isAllowedIceOrigin('', {}), false)
+    assert.equal(isAllowedIceOrigin('http://localhost:3000', {}), false)
+    assert.equal(isAllowedIceOrigin('http://localhost:3000', { ALLOW_LOCALHOST_ORIGIN: 'true' }), true)
     assert.equal(isAllowedIceOrigin('https://evil.example.com', {}), false)
+
+    assert.equal(hasValidIceBearerToken('Bearer bot_secret_123', { ICE_AUTH_TOKEN: 'bot_secret_123' }), true)
+    assert.equal(hasValidIceBearerToken('Bearer wrong_secret', { ICE_AUTH_TOKEN: 'bot_secret_123' }), false)
+    assert.equal(hasValidIceBearerToken('', { ICE_AUTH_TOKEN: 'bot_secret_123' }), false)
+
+    assert.equal(
+      isAllowedIceRequest(
+        new Request('https://ice.codin.gg/v1/ice', {
+          headers: { Origin: 'https://chat.codin.gg', 'Sec-Fetch-Site': 'same-site' }
+        }),
+        {}
+      ),
+      true
+    )
+    assert.equal(
+      isAllowedIceRequest(
+        new Request('https://ice.codin.gg/v1/ice', {
+          headers: { Origin: 'https://chat.codin.gg', 'Sec-Fetch-Site': 'cross-site' }
+        }),
+        {}
+      ),
+      false
+    )
 
     // 2. Health endpoint + unconfigured STUN fallback
     const healthRes = await iceWorker.fetch(
@@ -1309,6 +1338,7 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
       {}
     )
     assert.equal(healthRes.status, 200)
+    assert.equal(healthRes.headers.get('Access-Control-Allow-Origin'), 'https://chat.codin.gg')
     assert.deepEqual(await healthRes.json(), {
       status: 'ok',
       service: 'ice.codin.gg',
@@ -1326,7 +1356,8 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
     assert.equal(fallbackBody.relayAvailable, false)
     assert.deepEqual(fallbackBody.iceServers, [{ urls: ['stun:stun.cloudflare.com:3478'] }])
 
-    // 3. Rejects unauthorized third-party Origin with 403
+    // 3. Rejects unauthorized third-party Origin AND missing Origin (scraper / no-referrer) with 403,
+    //    while allowing headless bot with valid ICE_AUTH_TOKEN Bearer header
     const forbiddenRes = await iceWorker.fetch(
       new Request('https://ice.codin.gg/v1/ice', {
         headers: { Origin: 'https://attacker.invalid' }
@@ -1334,6 +1365,21 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
       { __rateMap: new Map() }
     )
     assert.equal(forbiddenRes.status, 403)
+    assert.equal(forbiddenRes.headers.get('Access-Control-Allow-Origin'), 'null')
+
+    const missingOriginRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice'),
+      { __rateMap: new Map(), ICE_AUTH_TOKEN: 'headless_bot_secret' }
+    )
+    assert.equal(missingOriginRes.status, 403)
+
+    const authedHeadlessRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: { Authorization: 'Bearer headless_bot_secret' }
+      }),
+      { __rateMap: new Map(), ICE_AUTH_TOKEN: 'headless_bot_secret' }
+    )
+    assert.equal(authedHeadlessRes.status, 200)
 
     // 4. Mints Cloudflare Realtime TURN credentials and strips port 53 while keeping 3478 & 5349
     let upstreamUrlCalled = null
@@ -1401,7 +1447,10 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
     // 5. Enforces per-IP token-bucket rate limit (burst 2 -> 3rd immediate call returns 429)
     const secondRes = await iceWorker.fetch(
       new Request('https://ice.codin.gg/v1/ice', {
-        headers: { 'CF-Connecting-IP': '203.0.113.42' }
+        headers: {
+          Origin: 'https://chat.codin.gg',
+          'CF-Connecting-IP': '203.0.113.42'
+        }
       }),
       workerEnv
     )
@@ -1409,7 +1458,10 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
 
     const limitedRes = await iceWorker.fetch(
       new Request('https://ice.codin.gg/v1/ice', {
-        headers: { 'CF-Connecting-IP': '203.0.113.42' }
+        headers: {
+          Origin: 'https://chat.codin.gg',
+          'CF-Connecting-IP': '203.0.113.42'
+        }
       }),
       workerEnv
     )

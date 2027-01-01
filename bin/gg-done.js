@@ -1,8 +1,21 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { DEFAULT_ICE_ENDPOINT, DEFAULT_NODE_ROOMS, createPeerNode } from '../lib/peer-node.js'
+import {
+  DEFAULT_ICE_ENDPOINT,
+  DEFAULT_NODE_ROOMS,
+  createEd25519Identity,
+  createPeerNode,
+  loadNodeIdentity
+} from '../lib/peer-node.js'
+import {
+  SSHSIG_NAMESPACE,
+  buildDelegationChallenge
+} from '../public/js/sshsig.js'
 
 export const SUPPORTED_BOT_COMMANDS = Object.freeze([
   'help',
@@ -15,11 +28,18 @@ export const SUPPORTED_BOT_COMMANDS = Object.freeze([
   'uptime'
 ])
 
+export const DEFAULT_BOT_KEY_FILE = '.gg-done-key.json'
+export const DEFAULT_BOT_CLAIM_FILE = '.gg-done-claim.json'
+export const DEFAULT_BOT_SSH_KEY_NAME = 'id_gg_done'
+
 const SUPPORTED_SET = new Set(SUPPORTED_BOT_COMMANDS)
 const DEFAULT_MAX_COMMANDS = 3
 const DEFAULT_WINDOW_MS = 5000
 const MAX_ECHO_CHARS = 512
 const MAX_RATE_TRACKED_PEERS = 1024
+const DEFAULT_CLAIM_TTL_SECONDS = 365 * 86400
+const DEFAULT_RENEW_BEFORE_SECONDS = 7 * 86400
+const GITHUB_HANDLE_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/
 
 const textEncoder = new TextEncoder()
 
@@ -36,6 +56,177 @@ function formatDuration (ms) {
   const mins = Math.floor((totalSec % 3600) / 60)
   const secs = totalSec % 60
   return `${hours}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`
+}
+
+function writeSecureJsonFile (filePath, payload) {
+  const resolved = path.resolve(filePath)
+  fs.mkdirSync(path.dirname(resolved), { recursive: true })
+  fs.writeFileSync(resolved, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  try {
+    fs.chmodSync(resolved, 0o600)
+  } catch {
+    // Ignore chmod no-ops on platforms without POSIX file modes
+  }
+}
+
+function defaultSignWithSshKeygen (challenge, sshKeyPath) {
+  const resolvedKeyPath = path.resolve(sshKeyPath)
+  return execFileSync(
+    'ssh-keygen',
+    ['-Y', 'sign', '-f', resolvedKeyPath, '-n', SSHSIG_NAMESPACE],
+    {
+      input: challenge,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    }
+  ).trim()
+}
+
+export async function ensureBotSshIdentity (options = {}) {
+  const nick = String(options.nick || 'gg-done').replace(/^[@~]+/, '').trim() || 'gg-done'
+  const ghUser = String(options.ghUser || nick).replace(/^[@~]+/, '').trim().toLowerCase()
+  if (!GITHUB_HANDLE_RE.test(ghUser)) {
+    throw new Error(`Invalid GitHub handle "${ghUser}" for SSHSIG delegation`)
+  }
+
+  const defaultSshKey = path.join(os.homedir(), '.ssh', DEFAULT_BOT_SSH_KEY_NAME)
+  const sshKeyPath = options.sshKeyPath !== undefined
+    ? (options.sshKeyPath ? path.resolve(options.sshKeyPath) : null)
+    : defaultSshKey
+  const autoSign = options.autoSign !== false
+  const hasSshSigningKey = Boolean(autoSign && sshKeyPath && fs.existsSync(sshKeyPath))
+
+  const keyFile = options.keyFile !== undefined
+    ? options.keyFile
+    : ((hasSshSigningKey || fs.existsSync(DEFAULT_BOT_KEY_FILE)) ? DEFAULT_BOT_KEY_FILE : null)
+  const sshsigFile = options.sshsigFile !== undefined
+    ? options.sshsigFile
+    : ((hasSshSigningKey || fs.existsSync(DEFAULT_BOT_CLAIM_FILE)) ? DEFAULT_BOT_CLAIM_FILE : null)
+
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000)
+  const ttlSeconds = options.ttlSeconds ?? DEFAULT_CLAIM_TTL_SECONDS
+  const renewBeforeSeconds = options.renewBeforeSeconds ?? DEFAULT_RENEW_BEFORE_SECONDS
+  const signChallengeFn = options.signChallengeFn || defaultSignWithSshKeygen
+  const logFn = typeof options.logFn === 'function' ? options.logFn : null
+
+  // 1. Load existing { spki, pkcs8 } keyFile or generate and persist a fresh Ed25519 identity
+  let identity = null
+  let keyGenerated = false
+
+  if (keyFile && fs.existsSync(keyFile)) {
+    try {
+      const loaded = await loadNodeIdentity({
+        keyFile,
+        nick: ghUser,
+        strictFiles: true
+      })
+      identity = loaded.identity
+    } catch {
+      if (logFn) {
+        logFn(`[gg-done] replacing incompatible ${keyFile} with { spki, pkcs8 } Ed25519 format`)
+      }
+    }
+  }
+
+  if (!identity) {
+    identity = await createEd25519Identity(ghUser)
+    keyGenerated = true
+    if (keyFile) {
+      writeSecureJsonFile(keyFile, {
+        spki: identity.pubkey,
+        pkcs8: identity.pkcs8,
+        nick: ghUser
+      })
+    }
+  }
+
+  // 2. Check existing SSHSIG claim file; if missing, mismatched, or expiring soon, sign with ~/.ssh/id_gg_done
+  let delegation = null
+  let claimSigned = false
+
+  if (sshsigFile && fs.existsSync(sshsigFile)) {
+    try {
+      const loadedClaim = await loadNodeIdentity({
+        identity,
+        sshsigFile,
+        ghUser,
+        nowSec,
+        strictFiles: true
+      })
+      if (
+        loadedClaim.delegation &&
+        loadedClaim.delegation.ghUser === ghUser &&
+        (loadedClaim.delegation.exp - nowSec) > renewBeforeSeconds
+      ) {
+        delegation = loadedClaim.delegation
+      }
+    } catch {
+      delegation = null
+    }
+  }
+
+  if (!delegation && sshsigFile && hasSshSigningKey) {
+    if (!identity.sessionPubkeyHex) {
+      throw new Error('Loaded identity does not expose a raw Ed25519 sessionPubkeyHex for SSHSIG signing')
+    }
+    const exp = nowSec + ttlSeconds
+    const challenge = buildDelegationChallenge(ghUser, identity.sessionPubkeyHex, exp)
+    const sshsig = await signChallengeFn(challenge, sshKeyPath)
+
+    writeSecureJsonFile(sshsigFile, {
+      ghUser,
+      challenge,
+      sshsig,
+      exp
+    })
+    claimSigned = true
+
+    const verifiedLocal = await loadNodeIdentity({
+      identity,
+      sshsigFile,
+      ghUser,
+      nowSec,
+      strictFiles: true
+    })
+    delegation = verifiedLocal.delegation
+  }
+
+  // 3. Optional online verification against GitHub's SSH keys endpoints
+  if (delegation && sshsigFile && (options.verifyOnline === true || typeof options.fetchKeys === 'function')) {
+    try {
+      const verifiedOnline = await loadNodeIdentity({
+        identity,
+        sshsigFile,
+        ghUser,
+        nowSec,
+        strictFiles: true,
+        verifyOnline: options.verifyOnline === true,
+        fetchKeys: options.fetchKeys,
+        fetchImpl: options.fetchImpl
+      })
+      delegation = verifiedOnline.delegation
+    } catch (err) {
+      if (options.strictOnline === true) {
+        throw err
+      }
+      if (logFn) {
+        logFn(`[gg-done] warning: online GitHub key check skipped/failed (${err.message}); using locally verified SSHSIG`)
+      }
+    }
+  }
+
+  return {
+    identity,
+    delegation,
+    keyFile,
+    sshsigFile,
+    sshKeyPath: hasSshSigningKey ? sshKeyPath : null,
+    keyGenerated,
+    claimSigned
+  }
 }
 
 export function parseGgDoneCommand (rawBody, options = {}) {
@@ -292,14 +483,17 @@ export function attachGgDoneBot (peerNode, options = {}) {
   }
 }
 
-function parseCliArgs (argv) {
-  const env = process.env
+export function parseCliArgs (argv, env = process.env) {
   const relays = []
   const rooms = []
   let keyFile = env['GG_DONE_KEY_FILE'] || undefined
   let sshsigFile = env['GG_DONE_SSHSIG_FILE'] || undefined
+  let sshKeyPath = env['GG_DONE_SSH_KEY'] || undefined
+  let ghUser = env['GG_DONE_GH_USER'] || undefined
+  let autoSign = String(env['GG_DONE_AUTO_SIGN'] ?? 'true').trim().toLowerCase() !== 'false'
   let snapshotFile = env['GG_DONE_SNAPSHOT_FILE'] || undefined
   let iceEndpoint = env['ICE_ENDPOINT'] || undefined
+  let iceAuthToken = env['ICE_AUTH_TOKEN'] || undefined
   let disableIceEndpoint = false
   let nick = 'gg-done'
 
@@ -313,10 +507,18 @@ function parseCliArgs (argv) {
       keyFile = argv[++i]
     } else if (arg === '--sshsig' && argv[i + 1]) {
       sshsigFile = argv[++i]
+    } else if (arg === '--ssh-key' && argv[i + 1]) {
+      sshKeyPath = argv[++i]
+    } else if (arg === '--gh-user' && argv[i + 1]) {
+      ghUser = argv[++i]
+    } else if (arg === '--no-auto-sign') {
+      autoSign = false
     } else if (arg === '--snapshot' && argv[i + 1]) {
       snapshotFile = argv[++i]
     } else if (arg === '--ice-url' && argv[i + 1]) {
       iceEndpoint = argv[++i]
+    } else if (arg === '--ice-token' && argv[i + 1]) {
+      iceAuthToken = argv[++i]
     } else if (arg === '--no-ice-url') {
       disableIceEndpoint = true
     } else if (arg === '--nick' && argv[i + 1]) {
@@ -339,18 +541,45 @@ function parseCliArgs (argv) {
 
   return {
     nick,
+    ghUser,
     relays: resolvedRelays,
     rooms: rooms.length > 0 ? rooms : [...DEFAULT_NODE_ROOMS],
     keyFile,
     sshsigFile,
+    sshKeyPath,
+    autoSign,
     snapshotFile,
-    iceEndpoint
+    iceEndpoint,
+    iceAuthToken
   }
 }
 
 async function runCli () {
   const cliOpts = parseCliArgs(process.argv.slice(2))
-  const node = createPeerNode(cliOpts)
+  const bootstrapped = await ensureBotSshIdentity({
+    nick: cliOpts.nick,
+    ghUser: cliOpts.ghUser || cliOpts.nick,
+    keyFile: cliOpts.keyFile,
+    sshsigFile: cliOpts.sshsigFile,
+    sshKeyPath: cliOpts.sshKeyPath,
+    autoSign: cliOpts.autoSign,
+    verifyOnline: true,
+    logFn: (line) => process.stderr.write(`${line}\n`)
+  })
+
+  if (bootstrapped.claimSigned) {
+    process.stdout.write(
+      `[gg-done] signed SSHSIG claim @${bootstrapped.delegation?.ghUser || cliOpts.nick} -> ${bootstrapped.sshsigFile} (sshKey=${bootstrapped.sshKeyPath})\n`
+    )
+  }
+
+  const node = createPeerNode({
+    ...cliOpts,
+    keyFile: bootstrapped.keyFile,
+    sshsigFile: bootstrapped.sshsigFile,
+    identity: bootstrapped.identity,
+    delegation: bootstrapped.delegation
+  })
   const bot = attachGgDoneBot(node)
 
   await node.start()

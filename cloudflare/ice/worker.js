@@ -3,13 +3,15 @@ const DEFAULT_STUN_URLS = Object.freeze([
 ])
 
 const DEFAULT_TURN_API_BASE = 'https://rtc.live.cloudflare.com'
-const DEFAULT_TTL_SECONDS = 14400
+const DEFAULT_TTL_SECONDS = 3600
 const MIN_TTL_SECONDS = 60
-const MAX_TTL_SECONDS = 86400
-const DEFAULT_RATE_LIMIT_PER_MIN = 12
-const DEFAULT_RATE_LIMIT_BURST = 12
+const MAX_TTL_SECONDS = 7200
+const DEFAULT_RATE_LIMIT_PER_MIN = 6
+const DEFAULT_RATE_LIMIT_BURST = 6
 const MAX_TRACKED_IPS = 4096
 const BLOCKED_PORT_53_RE = /:53(?:\?|$)/
+
+const textEncoder = new TextEncoder()
 
 /** @type {Map<string, IceTokenBucket>} */
 const globalBucketsByIp = new Map()
@@ -45,8 +47,29 @@ export function clampTtlSeconds (rawValue, fallback = DEFAULT_TTL_SECONDS) {
   return Math.max(MIN_TTL_SECONDS, Math.min(MAX_TTL_SECONDS, Math.floor(num)))
 }
 
+function timingSafeEqualString (candidate, expected) {
+  const a = textEncoder.encode(candidate)
+  const b = textEncoder.encode(expected)
+  const maxLen = Math.max(a.byteLength, b.byteLength)
+  let diff = a.byteLength ^ b.byteLength
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a[i] || 0) ^ (b[i] || 0)
+  }
+  return diff === 0 && b.byteLength > 0
+}
+
+export function hasValidIceBearerToken (authHeader, env = {}) {
+  const configuredToken = typeof env.ICE_AUTH_TOKEN === 'string'
+    ? env.ICE_AUTH_TOKEN.trim()
+    : ''
+  if (!configuredToken || typeof authHeader !== 'string') return false
+  const match = authHeader.match(/^Bearer\s+(\S+)$/i)
+  if (!match) return false
+  return timingSafeEqualString(match[1], configuredToken)
+}
+
 export function isAllowedIceOrigin (originHeader, env = {}) {
-  const requireOrigin = String(env.REQUIRE_ORIGIN || '').trim().toLowerCase() === 'true'
+  const requireOrigin = String(env.REQUIRE_ORIGIN ?? 'true').trim().toLowerCase() !== 'false'
   if (!originHeader) {
     return !requireOrigin
   }
@@ -66,7 +89,11 @@ export function isAllowedIceOrigin (originHeader, env = {}) {
   }
 
   const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]') {
+  const allowLocalhost = String(env.ALLOW_LOCALHOST_ORIGIN || '').trim().toLowerCase() === 'true'
+  if (
+    allowLocalhost &&
+    (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]')
+  ) {
     return true
   }
 
@@ -104,17 +131,36 @@ export function isAllowedIceOrigin (originHeader, env = {}) {
   return false
 }
 
+export function isAllowedIceRequest (request, env = {}) {
+  const originHeader = request.headers.get('origin') || ''
+  const authHeader = request.headers.get('authorization') || ''
+
+  if (hasValidIceBearerToken(authHeader, env)) {
+    return !originHeader || isAllowedIceOrigin(originHeader, env)
+  }
+
+  const secFetchSite = (request.headers.get('sec-fetch-site') || '').trim().toLowerCase()
+  const rawAllowed = String(env.ALLOWED_ORIGINS || '').trim()
+  if (secFetchSite === 'cross-site' && !rawAllowed) {
+    return false
+  }
+
+  return isAllowedIceOrigin(originHeader, env)
+}
+
 function buildCorsHeaders (originHeader, env = {}) {
   const rawAllowed = String(env.ALLOWED_ORIGINS || '').trim()
-  let allowOrigin = '*'
-  if (originHeader && rawAllowed !== '*') {
-    allowOrigin = isAllowedIceOrigin(originHeader, env) ? originHeader : 'null'
+  let allowOrigin = 'null'
+  if (rawAllowed === '*') {
+    allowOrigin = '*'
+  } else if (originHeader && isAllowedIceOrigin(originHeader, env)) {
+    allowOrigin = originHeader
   }
 
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Accept, Content-Type',
+    'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin'
   }
@@ -201,13 +247,16 @@ function hasTurnRelayUrls (iceServers) {
   return false
 }
 
+function resolveTurnCredentials (env = {}) {
+  const rawId = env.CLOUDFLARE_TURN_TOKEN_ID || env.TURN_KEY_ID || ''
+  const rawToken = env.CLOUDFLARE_TURN_API_TOKEN || env.CLOUDFLARE_TURN_API_KEY || env.TURN_KEY_API_TOKEN || ''
+  const keyId = typeof rawId === 'string' ? rawId.trim() : ''
+  const apiToken = typeof rawToken === 'string' ? rawToken.trim() : ''
+  return keyId && apiToken ? { keyId, apiToken } : null
+}
+
 function hasTurnSecrets (env = {}) {
-  return Boolean(
-    typeof env.TURN_KEY_ID === 'string' &&
-    env.TURN_KEY_ID.trim() &&
-    typeof env.TURN_KEY_API_TOKEN === 'string' &&
-    env.TURN_KEY_API_TOKEN.trim()
-  )
+  return Boolean(resolveTurnCredentials(env))
 }
 
 function consumeIpQuota (request, env, nowMs) {
@@ -253,7 +302,7 @@ export default {
     const corsHeaders = buildCorsHeaders(originHeader, env)
 
     if (request.method === 'OPTIONS') {
-      if (originHeader && !isAllowedIceOrigin(originHeader, env)) {
+      if (!originHeader || !isAllowedIceOrigin(originHeader, env)) {
         return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
           status: 403,
           headers: {
@@ -320,7 +369,7 @@ export default {
       })
     }
 
-    if (!isAllowedIceOrigin(originHeader, env)) {
+    if (!isAllowedIceRequest(request, env)) {
       return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
         status: 403,
         headers: {
@@ -363,7 +412,8 @@ export default {
       ? clampTtlSeconds(requestedTtl, defaultTtl)
       : defaultTtl
 
-    if (!hasTurnSecrets(env)) {
+    const turnCreds = resolveTurnCredentials(env)
+    if (!turnCreds) {
       return new Response(JSON.stringify(buildFallbackResponsePayload(ttl)), {
         status: 200,
         headers: {
@@ -376,14 +426,13 @@ export default {
 
     const fetchImpl = typeof env.__fetchImpl === 'function' ? env.__fetchImpl : globalThis.fetch
     const apiBase = String(env.TURN_API_BASE || DEFAULT_TURN_API_BASE).replace(/\/+$/, '')
-    const turnKeyId = env.TURN_KEY_ID.trim()
-    const endpoint = `${apiBase}/v1/turn/keys/${encodeURIComponent(turnKeyId)}/credentials/generate-ice-servers`
+    const endpoint = `${apiBase}/v1/turn/keys/${encodeURIComponent(turnCreds.keyId)}/credentials/generate-ice-servers`
 
     try {
       const upstream = await fetchImpl(endpoint, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${env.TURN_KEY_API_TOKEN.trim()}`,
+          Authorization: `Bearer ${turnCreds.apiToken}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ ttl })

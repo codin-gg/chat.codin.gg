@@ -1,4 +1,4 @@
-import { createNostrRelay } from '../lib/nostr.js'
+import { createNostrRelay } from '../../lib/nostr.js'
 
 const MAX_WS_PAYLOAD_BYTES = 65536
 const MAX_ATTACHMENT_BYTES = 4096

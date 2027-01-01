@@ -195,10 +195,15 @@ export async function fetchRemoteIceServers (endpointUrl, options = {}) {
     timer?.unref?.()
   }
 
+  const headers = { Accept: 'application/json' }
+  if (typeof options.authToken === 'string' && options.authToken.trim()) {
+    headers.Authorization = `Bearer ${options.authToken.trim()}`
+  }
+
   try {
     const response = await fetchFn(endpointUrl, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers,
       cache: 'no-store',
       credentials: 'omit',
       signal: controller ? controller.signal : undefined

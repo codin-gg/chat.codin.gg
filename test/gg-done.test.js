@@ -5,7 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 
-import { attachGgDoneBot, parseGgDoneCommand } from '../bin/gg-done.js'
+import {
+  attachGgDoneBot,
+  ensureBotSshIdentity,
+  parseCliArgs,
+  parseGgDoneCommand
+} from '../bin/gg-done.js'
 import {
   DEFAULT_RING_BUFFER_MAX,
   createEd25519Identity,
@@ -381,6 +386,151 @@ describe('Deterministic @gg-done command parser & identity loader', () => {
       assert.equal(loaded.delegation.ghUser, 'gg-done')
       assert.ok(loaded.delegation.sshKeyFingerprint.startsWith('SHA256:'))
     } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-generates 0600 keyFile, auto-signs SSHSIG claim via ~/.ssh/id_gg_done on boot, reuses valid claims, and auto-renews expiring claims', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gg-done-autosign-'))
+    try {
+      const sshKeyPath = path.join(tmpDir, 'id_gg_done')
+      const keyFile = path.join(tmpDir, '.gg-done-key.json')
+      const sshsigFile = path.join(tmpDir, '.gg-done-claim.json')
+      await fs.writeFile(sshKeyPath, 'mock-openssh-ed25519-key', { mode: 0o600 })
+
+      const sshKeyPair = crypto.generateKeyPairSync('ed25519')
+      const spkiDer = sshKeyPair.publicKey.export({ type: 'spki', format: 'der' })
+      const rawPub32 = new Uint8Array(spkiDer.subarray(spkiDer.length - 32))
+      const pubKeyBlob = Buffer.concat([
+        encodeSshStr('ssh-ed25519'),
+        encodeSshBytes(rawPub32)
+      ])
+      const authorizedKeyLine = `ssh-ed25519 ${bytesToBase64(new Uint8Array(pubKeyBlob))} gg-done@local`
+
+      let signCalls = 0
+      const mockSignChallenge = async (challenge, keyPathArg) => {
+        signCalls += 1
+        assert.equal(keyPathArg, path.resolve(sshKeyPath))
+        const signingPayload = await buildSshSigSigningPayload(
+          challenge,
+          SSHSIG_NAMESPACE,
+          new Uint8Array(0),
+          'sha512'
+        )
+        const rawSig = crypto.sign(null, Buffer.from(signingPayload), sshKeyPair.privateKey)
+        const sigBlob = Buffer.concat([
+          encodeSshStr('ssh-ed25519'),
+          encodeSshBytes(rawSig)
+        ])
+        const versionBuf = Buffer.allocUnsafe(4)
+        versionBuf.writeUInt32BE(1, 0)
+        const binarySshSig = Buffer.concat([
+          Buffer.from('SSHSIG', 'utf8'),
+          versionBuf,
+          encodeSshBytes(pubKeyBlob),
+          encodeSshStr(SSHSIG_NAMESPACE),
+          encodeSshBytes(new Uint8Array(0)),
+          encodeSshStr('sha512'),
+          encodeSshBytes(sigBlob)
+        ])
+        const b64Lines = (bytesToBase64(new Uint8Array(binarySshSig)).match(/.{1,70}/g) || []).join('\n')
+        return `-----BEGIN SSH SIGNATURE-----\n${b64Lines}\n-----END SSH SIGNATURE-----`
+      }
+
+      clearGitHubKeysCache()
+      const mockFetchImpl = async () => ({
+        ok: true,
+        status: 200,
+        async json () {
+          return [{ id: 1, key: authorizedKeyLine }]
+        }
+      })
+
+      const nowSec = 1_800_000_000
+
+      // 1. First startup: generates keyFile + signs 1-year SSHSIG claim automatically
+      const firstBoot = await ensureBotSshIdentity({
+        nick: 'gg-done',
+        keyFile,
+        sshsigFile,
+        sshKeyPath,
+        nowSec,
+        signChallengeFn: mockSignChallenge,
+        verifyOnline: true,
+        fetchImpl: mockFetchImpl,
+        strictOnline: true
+      })
+      assert.equal(firstBoot.keyGenerated, true)
+      assert.equal(firstBoot.claimSigned, true)
+      assert.equal(signCalls, 1)
+      assert.equal(firstBoot.delegation?.ghUser, 'gg-done')
+
+      const keyStat = await fs.stat(keyFile)
+      const sigStat = await fs.stat(sshsigFile)
+      assert.equal(keyStat.mode & 0o777, 0o600)
+      assert.equal(sigStat.mode & 0o777, 0o600)
+
+      // 2. Second startup: reuses existing key + un-expired claim without calling ssh-keygen again
+      const secondBoot = await ensureBotSshIdentity({
+        nick: 'gg-done',
+        keyFile,
+        sshsigFile,
+        sshKeyPath,
+        nowSec: nowSec + 3600,
+        signChallengeFn: mockSignChallenge,
+        verifyOnline: true,
+        fetchImpl: mockFetchImpl,
+        strictOnline: true
+      })
+      assert.equal(secondBoot.keyGenerated, false)
+      assert.equal(secondBoot.claimSigned, false)
+      assert.equal(signCalls, 1)
+      assert.equal(secondBoot.identity.fingerprint, firstBoot.identity.fingerprint)
+
+      // 3. Startup within 7-day renewal window: preserves Ed25519 keypair and re-signs a fresh 1-year SSHSIG claim
+      const nearExpiryBoot = await ensureBotSshIdentity({
+        nick: 'gg-done',
+        keyFile,
+        sshsigFile,
+        sshKeyPath,
+        nowSec: nowSec + (363 * 86400),
+        signChallengeFn: mockSignChallenge,
+        verifyOnline: true,
+        fetchImpl: mockFetchImpl,
+        strictOnline: true
+      })
+      assert.equal(nearExpiryBoot.keyGenerated, false)
+      assert.equal(nearExpiryBoot.claimSigned, true)
+      assert.equal(signCalls, 2)
+      assert.equal(nearExpiryBoot.identity.fingerprint, firstBoot.identity.fingerprint)
+
+      const verifiedNode = createPeerNode({
+        nick: 'gg-done',
+        identity: nearExpiryBoot.identity,
+        delegation: nearExpiryBoot.delegation,
+        relays: [],
+        rtcFactory: createInMemoryRtcNetwork()
+      })
+      await verifiedNode.start()
+      assert.equal(verifiedNode.getDisplayHandle(), '@gg-done')
+      await verifiedNode.stop()
+
+      // 4. Verify CLI argument parser supports --relay, --key, --sshsig, --ssh-key, and --ice-token
+      const parsedCli = parseCliArgs([
+        '--relay', 'wss://nostr.codin.gg',
+        '--key', './.gg-done-key.json',
+        '--sshsig', './.gg-done-claim.json',
+        '--ssh-key', '~/.ssh/id_gg_done',
+        '--ice-token', 'turn_bot_tok'
+      ], {})
+      assert.deepEqual(parsedCli.relays, ['wss://nostr.codin.gg'])
+      assert.equal(parsedCli.keyFile, './.gg-done-key.json')
+      assert.equal(parsedCli.sshsigFile, './.gg-done-claim.json')
+      assert.equal(parsedCli.sshKeyPath, '~/.ssh/id_gg_done')
+      assert.equal(parsedCli.iceEndpoint, 'https://ice.codin.gg/v1/ice')
+      assert.equal(parsedCli.iceAuthToken, 'turn_bot_tok')
+    } finally {
+      clearGitHubKeysCache()
       await fs.rm(tmpDir, { recursive: true, force: true })
     }
   })
