@@ -19,10 +19,11 @@ import { hashArrayBufferSha256Async } from './worker-client.js'
 const IDENTITY_STORAGE_KEY = 'chat.codin.gg:identity:v1'
 const DELEGATION_STORAGE_KEY = 'chat.codin.gg:delegation:v1'
 const SESSION_PEER_ID_KEY = 'chat.codin.gg:peerId:v2'
+const ICE_ENDPOINT_STORAGE_KEY = 'chat.codin.gg:ice-endpoint:v1'
+export const DEFAULT_ICE_ENDPOINT = 'https://ice.codin.gg/v1/ice'
 export const DEFAULT_ICE_SERVERS = Object.freeze([
   Object.freeze({
     urls: Object.freeze([
-      'stun:stun.codin.gg:3478',
       'stun:stun.cloudflare.com:3478'
     ])
   })
@@ -52,6 +53,10 @@ const MAX_SEEN_SIGNAL_MSG_IDS = 4096
 const MAX_PRESENCE_TS_TRACKED = 1024
 const RELAY_OPEN_DEBOUNCE_MS = 800
 const ICE_DISCONNECTED_RECOVERY_MS = 3500
+const DEFAULT_OFFER_TIMEOUT_MS = 6000
+const DEFAULT_ICE_FETCH_TIMEOUT_MS = 3500
+const MIN_ICE_REFRESH_MS = 60 * 1000
+const BLOCKED_PORT_53_RE = /:53(?:\?|$)/
 const PING_INTERVAL_MS = 3000
 const STATS_INTERVAL_MS = 2500
 const PRESENCE_HEARTBEAT_MS = 25000
@@ -79,15 +84,31 @@ export function sanitizeFileMime (rawMime) {
   return SAFE_INLINE_MIME_SET.has(essence) ? essence : 'application/octet-stream'
 }
 
-function isValidStunServerUrl (url) {
-  return typeof url === 'string' && /^stuns?:[^\s]+$/i.test(url.trim())
+function isValidIceServerUrl (url) {
+  if (typeof url !== 'string') return false
+  const trimmed = url.trim()
+  if (!trimmed || BLOCKED_PORT_53_RE.test(trimmed)) return false
+  return /^(?:stuns?|turns?):[^\s]+$/i.test(trimmed)
+}
+
+function isTurnServerUrl (url) {
+  return typeof url === 'string' && /^turns?:/i.test(url.trim())
+}
+
+function cloneIceServerList (list) {
+  return list.map((entry) => {
+    const copy = {
+      urls: Array.isArray(entry.urls) ? [...entry.urls] : entry.urls
+    }
+    if (typeof entry.username === 'string') copy.username = entry.username
+    if (typeof entry.credential === 'string') copy.credential = entry.credential
+    return copy
+  })
 }
 
 export function resolveIceServers (customOverride = null) {
   if (customOverride === null || customOverride === undefined) {
-    return DEFAULT_ICE_SERVERS.map((s) => ({
-      urls: Array.isArray(s.urls) ? [...s.urls] : s.urls
-    }))
+    return cloneIceServerList(DEFAULT_ICE_SERVERS)
   }
 
   const candidateList = Array.isArray(customOverride)
@@ -95,34 +116,109 @@ export function resolveIceServers (customOverride = null) {
     : (Array.isArray(customOverride?.iceServers) ? customOverride.iceServers : null)
 
   if (!candidateList) {
-    return DEFAULT_ICE_SERVERS.map((s) => ({
-      urls: Array.isArray(s.urls) ? [...s.urls] : s.urls
-    }))
+    return cloneIceServerList(DEFAULT_ICE_SERVERS)
   }
 
   const servers = []
-  const seenUrls = new Set()
+  const seenKeyedUrls = new Set()
 
   for (const entry of candidateList) {
     if (!entry || typeof entry !== 'object') continue
-    const urls = Array.isArray(entry.urls)
-      ? entry.urls.filter(isValidStunServerUrl).map((u) => u.trim())
-      : (isValidStunServerUrl(entry.urls) ? [entry.urls.trim()] : [])
-    if (urls.length === 0) continue
+    const rawUrls = Array.isArray(entry.urls)
+      ? entry.urls
+      : (typeof entry.urls === 'string' ? [entry.urls] : [])
 
-    const filteredUrls = urls.filter((u) => {
-      if (seenUrls.has(u)) return false
-      seenUrls.add(u)
-      return true
-    })
-    if (filteredUrls.length === 0) continue
+    const validUrls = rawUrls
+      .filter(isValidIceServerUrl)
+      .map((u) => u.trim())
 
-    servers.push({
-      urls: filteredUrls.length === 1 ? filteredUrls[0] : filteredUrls
-    })
+    if (validUrls.length === 0) continue
+
+    const username = typeof entry.username === 'string' ? entry.username.trim() : ''
+    const credential = typeof entry.credential === 'string' ? entry.credential.trim() : ''
+    const hasTurnCreds = Boolean(username && credential)
+
+    const stunUrls = []
+    const turnUrls = []
+
+    for (const u of validUrls) {
+      if (isTurnServerUrl(u)) {
+        if (!hasTurnCreds) continue
+        const dedupeKey = `${username}@${u}`
+        if (seenKeyedUrls.has(dedupeKey)) continue
+        seenKeyedUrls.add(dedupeKey)
+        turnUrls.push(u)
+      } else {
+        if (seenKeyedUrls.has(u)) continue
+        seenKeyedUrls.add(u)
+        stunUrls.push(u)
+      }
+    }
+
+    if (hasTurnCreds && turnUrls.length > 0) {
+      const combined = [...stunUrls, ...turnUrls]
+      servers.push({
+        urls: combined.length === 1 ? combined[0] : combined,
+        username,
+        credential
+      })
+    } else if (stunUrls.length > 0) {
+      servers.push({
+        urls: stunUrls.length === 1 ? stunUrls[0] : stunUrls
+      })
+    }
   }
 
   return servers
+}
+
+export function hasTurnIceServer (iceServers) {
+  if (!Array.isArray(iceServers)) return false
+  for (const entry of iceServers) {
+    if (!entry || typeof entry !== 'object') continue
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls]
+    if (urls.some(isTurnServerUrl)) return true
+  }
+  return false
+}
+
+export async function fetchRemoteIceServers (endpointUrl, options = {}) {
+  if (!endpointUrl || typeof endpointUrl !== 'string') return null
+  const fetchFn = options.fetchImpl || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null)
+  if (!fetchFn) return null
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_ICE_FETCH_TIMEOUT_MS
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  let timer = null
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs)
+    timer?.unref?.()
+  }
+
+  try {
+    const response = await fetchFn(endpointUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: controller ? controller.signal : undefined
+    })
+    if (!response || !response.ok) return null
+    const payload = await response.json()
+    const resolved = resolveIceServers(payload?.iceServers ?? payload)
+    if (resolved.length === 0) return null
+    const rawTtl = Number(payload?.ttl)
+    const ttlSeconds = Number.isFinite(rawTtl) && rawTtl >= 60 ? Math.floor(rawTtl) : 3600
+    return {
+      iceServers: resolved,
+      ttlSeconds,
+      relayAvailable: hasTurnIceServer(resolved)
+    }
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 async function computeKeyFingerprints (spkiBytes) {
@@ -659,9 +755,17 @@ export class PeerMesh extends EventTarget {
     this.localPeerId = options.peerId || getOrCreateSessionPeerId(identity.fingerprint)
     this.signaling = options.signaling || new NostrSignalingPool()
     this.rtcFactory = options.rtcFactory || ((cfg) => new RTCPeerConnection(cfg))
-    this.iceServersOverride = options.iceServers || null
+    this.fetchImpl = options.fetchImpl || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null)
+    this.iceServersOverride = options.iceServers !== undefined ? options.iceServers : null
+    this.iceEndpoint = this.#resolveInitialIceEndpoint(options)
+    this.iceFetchTimeoutMs = options.iceFetchTimeoutMs ?? DEFAULT_ICE_FETCH_TIMEOUT_MS
+    this.activeIceServers = resolveIceServers(this.iceServersOverride)
+    this._iceRefreshInFlight = null
+    this._iceRefreshTimer = null
+    this._lastIceRefreshAt = 0
     this.fileInactivityTimeoutMs = options.fileInactivityTimeoutMs ?? FILE_TRANSFER_INACTIVITY_MS
     this.iceDisconnectedTimeoutMs = options.iceDisconnectedTimeoutMs ?? ICE_DISCONNECTED_RECOVERY_MS
+    this.offerTimeoutMs = options.offerTimeoutMs ?? DEFAULT_OFFER_TIMEOUT_MS
     this.relayOpenDebounceMs = options.relayOpenDebounceMs ?? RELAY_OPEN_DEBOUNCE_MS
     this.wsState = 'disconnected'
     this.destroyed = false
@@ -747,7 +851,123 @@ export class PeerMesh extends EventTarget {
     this.emit('wire-event', entry)
   }
 
+  #resolveInitialIceEndpoint (options = {}) {
+    if (options.iceEndpoint !== undefined) {
+      return options.iceEndpoint || null
+    }
+    if (options.iceServers !== undefined) {
+      return null
+    }
+    if (typeof window !== 'undefined' && !options.rtcFactory) {
+      try {
+        const saved = typeof localStorage !== 'undefined'
+          ? localStorage.getItem(ICE_ENDPOINT_STORAGE_KEY)
+          : null
+        if (saved && /^https?:\/\/[^\s]+$/i.test(saved.trim())) {
+          return saved.trim()
+        }
+      } catch {}
+      return DEFAULT_ICE_ENDPOINT
+    }
+    return null
+  }
+
+  #getCurrentIceServers () {
+    return cloneIceServerList(this.activeIceServers)
+  }
+
+  async refreshIceServers ({ force = false, reason = 'refresh' } = {}) {
+    if (this.destroyed || !this.iceEndpoint || !this.fetchImpl) {
+      return this.#getCurrentIceServers()
+    }
+    if (!force && this._iceRefreshInFlight) {
+      return this._iceRefreshInFlight
+    }
+    const now = Date.now()
+    if (!force && this._lastIceRefreshAt > 0 && now - this._lastIceRefreshAt < 15000) {
+      return this.#getCurrentIceServers()
+    }
+
+    const task = (async () => {
+      const result = await fetchRemoteIceServers(this.iceEndpoint, {
+        fetchImpl: this.fetchImpl,
+        timeoutMs: this.iceFetchTimeoutMs
+      })
+      if (this.destroyed || !result) {
+        return this.#getCurrentIceServers()
+      }
+
+      const prevJson = JSON.stringify(this.activeIceServers)
+      const nextJson = JSON.stringify(result.iceServers)
+      const configChanged = prevJson !== nextJson
+      const hadTurnBefore = hasTurnIceServer(this.activeIceServers)
+
+      this.activeIceServers = result.iceServers
+      this._lastIceRefreshAt = Date.now()
+
+      if (this._iceRefreshTimer) {
+        clearTimeout(this._iceRefreshTimer)
+        this._iceRefreshTimer = null
+      }
+      const refreshMs = Math.max(MIN_ICE_REFRESH_MS, Math.floor(result.ttlSeconds * 800))
+      this._iceRefreshTimer = setTimeout(() => {
+        this._iceRefreshTimer = null
+        this.refreshIceServers({ force: true, reason: 'ttl-renewal' }).catch(() => {})
+      }, refreshMs)
+      this._iceRefreshTimer?.unref?.()
+
+      this.logWire(
+        'ICE',
+        `ICE servers loaded (${result.relayAvailable ? 'STUN + TURN relay' : 'STUN-only'}) via ${this.iceEndpoint} (${reason})`,
+        { relayAvailable: result.relayAvailable, reason }
+      )
+
+      if (configChanged) {
+        for (const peer of this.peers.values()) {
+          let applied = false
+          if (typeof peer.pc?.setConfiguration === 'function') {
+            try {
+              peer.pc.setConfiguration({ iceServers: this.#getCurrentIceServers() })
+              applied = true
+              peer.needsPcRecreateForIceConfig = false
+            } catch {
+              peer.needsPcRecreateForIceConfig = true
+            }
+          } else {
+            peer.needsPcRecreateForIceConfig = true
+          }
+
+          const iceState = peer.pc?.iceConnectionState
+          const channelOpen = peer.chatChannel?.readyState === 'open'
+          const upgradedToTurnWhileConnecting = !hadTurnBefore && result.relayAvailable && !channelOpen
+          if (
+            upgradedToTurnWhileConnecting ||
+            iceState === 'disconnected' ||
+            iceState === 'failed' ||
+            (!applied && peer.pendingIceRestart)
+          ) {
+            this.#triggerOrQueueIceRestart(peer, 'ice-config-updated')
+          }
+        }
+      }
+
+      return this.#getCurrentIceServers()
+    })()
+
+    this._iceRefreshInFlight = task
+    try {
+      return await task
+    } finally {
+      if (this._iceRefreshInFlight === task) {
+        this._iceRefreshInFlight = null
+      }
+    }
+  }
+
   #hasOpenSignalingRelay () {
+    if (typeof this.signaling.hasVerifiedOpenRelay === 'function') {
+      return this.signaling.hasVerifiedOpenRelay()
+    }
     if (typeof this.signaling.hasOpenRelay === 'function') {
       return this.signaling.hasOpenRelay()
     }
@@ -908,14 +1128,13 @@ export class PeerMesh extends EventTarget {
   }
 
   #handleNetworkInterfaceChange (reason) {
-    this.logWire('ICE', `Network interface switch (${reason}) -> checking relays & ICE paths`, { reason })
+    this.logWire('ICE', `Network interface switch (${reason}) -> refreshing TURN/ICE & checking relays`, { reason })
     this.signaling.forceHealthCheckAndReconnect?.(reason)
+    this.refreshIceServers({ force: true, reason }).catch(() => {})
 
     for (const peer of this.peers.values()) {
-      const iceState = peer.pc?.iceConnectionState
-      if (iceState === 'disconnected' || iceState === 'failed' || peer.pendingIceRestart) {
-        this.#triggerOrQueueIceRestart(peer, reason)
-      }
+      peer.pendingIceRestart = true
+      this.#triggerOrQueueIceRestart(peer, reason)
     }
   }
 
@@ -936,6 +1155,11 @@ export class PeerMesh extends EventTarget {
       }
       this.#flushPendingIceRestarts()
       this.#scheduleDebouncedRelayOpenPresence()
+    })
+
+    this.signaling.addEventListener('relay-healthy', () => {
+      if (this.destroyed) return
+      this.#flushPendingIceRestarts()
     })
 
     this.signaling.addEventListener('wire', ({ detail }) => {
@@ -1005,6 +1229,7 @@ export class PeerMesh extends EventTarget {
 
   connect () {
     if (this.destroyed) return
+    this.refreshIceServers({ reason: 'connect' }).catch(() => {})
     this.signaling.connect()
   }
 
@@ -1699,7 +1924,7 @@ export class PeerMesh extends EventTarget {
   #createPeerConnection (remotePeerId, meta = {}, options = {}) {
     const polite = this.localPeerId < remotePeerId
     const pc = this.rtcFactory({
-      iceServers: resolveIceServers(this.iceServersOverride)
+      iceServers: this.#getCurrentIceServers()
     }, {
       localPeerId: this.localPeerId,
       remotePeerId,
@@ -1723,7 +1948,9 @@ export class PeerMesh extends EventTarget {
       incomingOfferPending: Boolean(options.incomingOfferPending),
       hasCompletedInitialNegotiation: false,
       pendingIceRestart: false,
+      needsPcRecreateForIceConfig: false,
       disconnectedTimer: null,
+      offerWatchdogTimer: null,
       dtlsStatus: 'pending',
       dtlsError: null,
       establishedRemoteDtlsFp: null,
@@ -1925,6 +2152,7 @@ export class PeerMesh extends EventTarget {
       }, peer.nostrPubkey || null)
 
       if (!sent) {
+        this.#clearOfferWatchdog(peer)
         peer.pendingIceRestart = true
         if (pc.signalingState === 'have-local-offer') {
           await pc.setLocalDescription({ type: 'rollback' }).catch(() => {})
@@ -1934,8 +2162,10 @@ export class PeerMesh extends EventTarget {
 
       peer.pendingIceRestart = false
       peer.hasCompletedInitialNegotiation = true
+      this.#armOfferWatchdog(peer)
       return true
     } catch (err) {
+      this.#clearOfferWatchdog(peer)
       this.logWire('SDP', `Negotiation error with ${peer.nick}#${peer.fingerprint}: ${err.message}`, {
         peerId: remotePeerId
       })
@@ -1945,12 +2175,36 @@ export class PeerMesh extends EventTarget {
     }
   }
 
+  #clearOfferWatchdog (peer) {
+    if (peer?.offerWatchdogTimer) {
+      clearTimeout(peer.offerWatchdogTimer)
+      peer.offerWatchdogTimer = null
+    }
+  }
+
+  #armOfferWatchdog (peer) {
+    this.#clearOfferWatchdog(peer)
+    if (!this.offerTimeoutMs || this.offerTimeoutMs <= 0) return
+    const remotePeerId = peer.peerId
+    peer.offerWatchdogTimer = setTimeout(() => {
+      peer.offerWatchdogTimer = null
+      if (this.destroyed || this.peers.get(remotePeerId) !== peer) return
+      if (peer.pc?.signalingState === 'have-local-offer') {
+        this.logWire('ICE', `Offer timed out waiting for answer from ${this.getPeerDisplayHandle(remotePeerId, peer.nick, peer.fingerprint)}; restarting ICE`, {
+          peerId: remotePeerId
+        })
+        this.#triggerOrQueueIceRestart(peer, 'offer-timeout')
+      }
+    }, this.offerTimeoutMs)
+    peer.offerWatchdogTimer?.unref?.()
+  }
+
   #triggerOrQueueIceRestart (peer, reason) {
     if (this.destroyed || this.peers.get(peer.peerId) !== peer) return
     const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false
     if (!isOnline || !this.#hasOpenSignalingRelay()) {
       peer.pendingIceRestart = true
-      this.logWire('ICE', `Queued ICE restart (${reason}) for ${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)} until relay reconnects`, {
+      this.logWire('ICE', `Queued ICE restart (${reason}) for ${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)} until verified relay is open`, {
         peerId: peer.peerId,
         reason
       })
@@ -1959,6 +2213,16 @@ export class PeerMesh extends EventTarget {
 
     const remotePeerId = peer.peerId
     this.#enqueuePeerTask(remotePeerId, async () => {
+      if (this._iceRefreshInFlight) {
+        await Promise.race([
+          this._iceRefreshInFlight.catch(() => {}),
+          new Promise((resolve) => {
+            const t = setTimeout(resolve, 1500)
+            t?.unref?.()
+          })
+        ])
+      }
+
       let current = this.peers.get(remotePeerId)
       if (this.destroyed || !current) return
       const sharedRoom = this.#getSharedRooms(remotePeerId)[0]
@@ -1969,6 +2233,8 @@ export class PeerMesh extends EventTarget {
         return
       }
 
+      this.#clearOfferWatchdog(current)
+
       if (current.pc.signalingState === 'have-local-offer') {
         try {
           await current.pc.setLocalDescription({ type: 'rollback' })
@@ -1977,19 +2243,22 @@ export class PeerMesh extends EventTarget {
         }
       }
 
-      if (current.pc.signalingState !== 'stable') {
+      if (current.pc.signalingState !== 'stable' || current.needsPcRecreateForIceConfig) {
         const meta = {
           nostrPubkey: current.nostrPubkey,
           nick: current.nick,
           fingerprint: current.fingerprint,
           pubkey: current.pubkey
         }
-        this.logWire('ICE', `Recreating wedged PeerConnection (${current.pc.signalingState}) for ${this.getPeerDisplayHandle(remotePeerId, current.nick, current.fingerprint)}`, {
+        this.logWire('ICE', `Recreating PeerConnection (${current.needsPcRecreateForIceConfig ? 'updated TURN config' : current.pc.signalingState}) for ${this.getPeerDisplayHandle(remotePeerId, current.nick, current.fingerprint)}`, {
           peerId: remotePeerId,
           reason
         })
         this.#destroyPeer(remotePeerId, { preserveClaim: true })
         current = this.#createPeerConnection(remotePeerId, meta)
+        if (!current.hasCompletedInitialNegotiation && current.pc.signalingState === 'stable') {
+          await this.#sendLocalOffer(current, sharedRoom, { iceRestart: false })
+        }
         return
       }
 
@@ -2149,6 +2418,7 @@ export class PeerMesh extends EventTarget {
           throw sdpErr
         }
         peer.isSettingRemoteAnswerPending = false
+        this.#clearOfferWatchdog(peer)
 
         this.#evictStalePeersForPubkey(peer.pubkey, remotePeerId)
 
@@ -3201,6 +3471,7 @@ export class PeerMesh extends EventTarget {
       clearTimeout(peer.disconnectedTimer)
       peer.disconnectedTimer = null
     }
+    this.#clearOfferWatchdog(peer)
     this.peers.delete(peerId)
     if (!options.preserveClaim) {
       this.verifiedClaimsByPeerId.delete(peerId)
@@ -3218,6 +3489,10 @@ export class PeerMesh extends EventTarget {
     if (this.pingTimer) clearInterval(this.pingTimer)
     if (this.statsTimer) clearInterval(this.statsTimer)
     if (this.presenceTimer) clearInterval(this.presenceTimer)
+    if (this._iceRefreshTimer) {
+      clearTimeout(this._iceRefreshTimer)
+      this._iceRefreshTimer = null
+    }
     if (this._relayOpenAnnounceTimer) {
       clearTimeout(this._relayOpenAnnounceTimer)
       this._relayOpenAnnounceTimer = null

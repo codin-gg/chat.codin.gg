@@ -15,7 +15,8 @@
     <meta name="apple-mobile-web-app-title" content="codin.chat" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
@@ -24,6 +25,14 @@
       <aside id="sidebar" class="sidebar" aria-label="Channels and peers">
         <header class="sidebar-header">
           <div class="brand-lockup">
+            <img
+              src="./favicon.svg"
+              alt=""
+              width="20"
+              height="20"
+              class="brand-icon"
+              aria-hidden="true"
+            />
             <span class="brand-wordmark">chat.codin.gg</span>
           </div>
           <div id="ws-indicator" class="signal-state" data-state="disconnected" title="NIP-01 Nostr signaling relay status">
@@ -101,7 +110,8 @@
           </div>
           <div class="topbar-actions">
             <button id="pwa-install-btn" type="button" class="btn-ghost btn-sm" hidden>
-              Install
+              <span class="label-full">Install</span>
+              <span class="label-compact" aria-hidden="true">App</span>
             </button>
             <button
               id="notify-toggle-btn"
@@ -144,7 +154,8 @@
             id="composer-input"
             class="composer-input"
             rows="1"
-            placeholder="Message #lobby or run /gg <cmd>, /claim <gh>, /dm, /notify, /nick, /join, /whois, /help"
+            enterkeyhint="send"
+            placeholder="Message #lobby or /help"
             aria-label="Message or slash command"
           ></textarea>
           <button id="send-btn" type="submit" class="btn-primary composer-send">Send</button>

@@ -269,21 +269,31 @@ describe('chat.codin.gg HTTP static, NIP-11, PWA assets, and security headers', 
       assert.equal(index.statusCode, 200)
       assert.match(index.body, /chat\.codin\.gg/)
       assert.match(index.body, /manifest\.webmanifest/)
+      assert.match(index.body, /favicon-32x32\.png/)
+      assert.match(index.body, /class="brand-icon"/)
 
       const manifest = await httpGet(port, '/manifest.webmanifest')
       assert.equal(manifest.statusCode, 200)
       assert.match(manifest.headers['content-type'], /application\/manifest\+json/)
       const manifestJson = JSON.parse(manifest.body)
       assert.equal(manifestJson.display, 'standalone')
+      assert.ok(manifestJson.icons.some((i) => i.src === './favicon-32x32.png'))
 
       const sw = await httpGet(port, '/sw.js')
       assert.equal(sw.statusCode, 200)
       assert.equal(sw.headers['service-worker-allowed'], '/')
-      assert.match(sw.body, /chat-codin-gg-v6/)
+      assert.match(sw.body, /chat-codin-gg-v8/)
+      assert.match(sw.body, /favicon-32x32\.png/)
       assert.doesNotMatch(sw.body, /icons\/icon\.svg/)
 
       const orphanSvg = await httpGet(port, '/icons/icon.svg')
       assert.equal(orphanSvg.statusCode, 404)
+
+      const favicon32 = await httpGet(port, '/favicon-32x32.png')
+      assert.equal(favicon32.statusCode, 200)
+      assert.equal(favicon32.headers['content-type'], 'image/png')
+      assert.equal(favicon32.raw[0], 0x89)
+      assert.equal(favicon32.raw[1], 0x50)
 
       const pngIcon = await httpGet(port, '/icons/pwa-192x192.png')
       assert.equal(pngIcon.statusCode, 200)

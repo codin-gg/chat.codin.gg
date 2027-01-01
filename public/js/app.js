@@ -907,7 +907,13 @@ function renderInspectorRelays () {
 
     const meta = document.createElement('div')
     meta.className = 'relay-meta'
-    const roleLabel = relay.isPrimary ? 'embedded NIP-01' : relay.isCustom ? 'custom' : 'fallback'
+    const roleLabel = relay.isEmbedded
+      ? 'dev embedded NIP-01'
+      : relay.url === 'wss://nostr.codin.gg' || relay.isPrimary
+        ? 'primary NIP-01'
+        : relay.isCustom
+          ? 'custom'
+          : 'fallback'
     const statusSpan = document.createElement('span')
     statusSpan.textContent = `${roleLabel} · ${relay.state}`
     const countsSpan = document.createElement('span')
@@ -1029,7 +1035,8 @@ function switchRoom (rawRoom) {
 
   state.activeRoom = room
   state.unreadByRoom.set(room, 0)
-  els.composerInput.placeholder = `Message ${room} or run /gg <cmd>, /claim <gh>, /dm, /notify, /nick, /join, /whois, /help`
+  els.composerInput.placeholder = `Message ${room} or /help`
+  resizeComposer()
 
   if (window.location.hash !== room) {
     window.history.replaceState(null, '', room)
@@ -1472,8 +1479,18 @@ async function handleFileUpload (file) {
 }
 
 function resizeComposer () {
-  els.composerInput.style.height = 'auto'
-  els.composerInput.style.height = `${Math.min(els.composerInput.scrollHeight, 140)}px`
+  const input = els.composerInput
+  if (!input) return
+  if (!input.value) {
+    input.style.height = ''
+    input.style.overflowY = 'hidden'
+    return
+  }
+  input.style.height = '0px'
+  const minHeight = parseFloat(window.getComputedStyle(input).minHeight) || 38
+  const nextHeight = Math.max(minHeight, Math.min(input.scrollHeight, 132))
+  input.style.height = `${nextHeight}px`
+  input.style.overflowY = input.scrollHeight > 132 ? 'auto' : 'hidden'
 }
 
 function triggerTypingSignal () {
@@ -1561,14 +1578,22 @@ function closeOverlayDrawers () {
 
 function syncVisualViewport () {
   const vv = window.visualViewport
-  const height = vv ? Math.round(vv.height) : window.innerHeight
+  const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0
+  const height = vv ? Math.round(vv.height) : layoutHeight
   const offsetTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0
+  const keyboardOpen = Boolean(vv && layoutHeight > 0 && (layoutHeight - vv.height > 110))
+  document.documentElement.dataset.keyboard = keyboardOpen ? 'open' : 'closed'
+
+  if (!keyboardOpen && (window.scrollY !== 0 || window.scrollX !== 0)) {
+    window.scrollTo(0, 0)
+  }
+
   const heightChanged = height > 0 && height !== state.lastViewportHeight
   if (height > 0) {
     state.lastViewportHeight = height
     document.documentElement.style.setProperty('--app-height', `${height}px`)
   }
-  document.documentElement.style.setProperty('--app-offset-top', `${offsetTop}px`)
+  document.documentElement.style.setProperty('--app-offset-top', `${keyboardOpen ? offsetTop : 0}px`)
   if (!isSidebarDrawerViewport() && els.sidebar.classList.contains('is-open')) {
     els.sidebar.classList.remove('is-open')
     els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
@@ -1867,6 +1892,20 @@ function bindDomEvents () {
       event.preventDefault()
       handleSendMessage()
     }
+  })
+
+  els.composerInput.addEventListener('focus', () => {
+    setTimeout(syncVisualViewport, 80)
+    setTimeout(syncVisualViewport, 260)
+  })
+
+  els.composerInput.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0)
+      }
+      syncVisualViewport()
+    }, 120)
   })
 
   els.joinChannelForm.addEventListener('submit', (event) => {

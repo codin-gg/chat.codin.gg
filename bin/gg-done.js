@@ -2,7 +2,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { DEFAULT_NODE_ROOMS, createPeerNode } from '../lib/peer-node.js'
+import { DEFAULT_ICE_ENDPOINT, DEFAULT_NODE_ROOMS, createPeerNode } from '../lib/peer-node.js'
 
 export const SUPPORTED_BOT_COMMANDS = Object.freeze([
   'help',
@@ -299,6 +299,8 @@ function parseCliArgs (argv) {
   let keyFile = env['GG_DONE_KEY_FILE'] || undefined
   let sshsigFile = env['GG_DONE_SSHSIG_FILE'] || undefined
   let snapshotFile = env['GG_DONE_SNAPSHOT_FILE'] || undefined
+  let iceEndpoint = env['ICE_ENDPOINT'] || undefined
+  let disableIceEndpoint = false
   let nick = 'gg-done'
 
   for (let i = 0; i < argv.length; i++) {
@@ -313,6 +315,10 @@ function parseCliArgs (argv) {
       sshsigFile = argv[++i]
     } else if (arg === '--snapshot' && argv[i + 1]) {
       snapshotFile = argv[++i]
+    } else if (arg === '--ice-url' && argv[i + 1]) {
+      iceEndpoint = argv[++i]
+    } else if (arg === '--no-ice-url') {
+      disableIceEndpoint = true
     } else if (arg === '--nick' && argv[i + 1]) {
       nick = argv[++i]
     }
@@ -322,14 +328,23 @@ function parseCliArgs (argv) {
   const fallbackRelays = rawEnvRelays
     ? rawEnvRelays.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined
+  const resolvedRelays = relays.length > 0 ? relays : fallbackRelays
+  const usesRemoteWss = Array.isArray(resolvedRelays) && resolvedRelays.some((r) => /^wss:\/\//i.test(r))
+
+  if (disableIceEndpoint) {
+    iceEndpoint = null
+  } else if (iceEndpoint === undefined && usesRemoteWss) {
+    iceEndpoint = DEFAULT_ICE_ENDPOINT
+  }
 
   return {
     nick,
-    relays: relays.length > 0 ? relays : fallbackRelays,
+    relays: resolvedRelays,
     rooms: rooms.length > 0 ? rooms : [...DEFAULT_NODE_ROOMS],
     keyFile,
     sshsigFile,
-    snapshotFile
+    snapshotFile,
+    iceEndpoint
   }
 }
 

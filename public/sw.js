@@ -1,9 +1,10 @@
-const CACHE_NAME = 'chat-codin-gg-v6'
+const CACHE_NAME = 'chat-codin-gg-v8'
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './style.css',
   './favicon.svg',
+  './favicon-32x32.png',
   './manifest.webmanifest',
   './apple-touch-icon.png',
   './icons/icon-maskable.svg',

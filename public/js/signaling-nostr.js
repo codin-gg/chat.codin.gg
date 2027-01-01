@@ -8,12 +8,12 @@ const ROOM_TAG_PREFIX = 'chat.codin.gg:'
 const ROOM_KEY_PREFIX = 'chat.codin.gg:room-key:'
 const HKDF_SALT = 'chat.codin.gg:nostr-signal:v1'
 const HKDF_INFO = 'aes-256-gcm'
-const RELAY_CONFIG_STORAGE_KEY = 'chat.codin.gg:relays:v2'
+const RELAY_CONFIG_STORAGE_KEY = 'chat.codin.gg:relays:v3'
 const SESSION_NOSTR_SECKEY = 'chat.codin.gg:nostr-seckey:v1'
 const MAX_SEEN_EVENT_IDS = 4096
 const BASE_RECONNECT_MS = 1500
 const MAX_RECONNECT_MS = 60000
-const HEALTH_CHECK_TIMEOUT_MS = 2500
+const HEALTH_CHECK_TIMEOUT_MS = 1800
 const HEALTH_CHECK_SUB_ID = '__hc_probe'
 
 export const FALLBACK_RELAYS = [
@@ -125,17 +125,40 @@ export function getOrCreateSessionNostrKeys (forceRotate = false) {
   }
 }
 
+export const PRIMARY_PROD_RELAY = 'wss://nostr.codin.gg'
+
 const EXPLICIT_CODIN_RELAY_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:nostr|relay)(?:-[a-z0-9-]+)?\.codin\.gg$/
+const PRIVATE_LAN_IPV4_RE = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|0\.0\.0\.0)$/
+
+export function isDevEmbeddedRelayHost (hostname) {
+  if (!hostname || typeof hostname !== 'string') return false
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (!lower) return false
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower === '::1' ||
+    PRIVATE_LAN_IPV4_RE.test(lower)
+  ) {
+    return true
+  }
+  if (
+    lower.endsWith('.usercontent.goog') ||
+    lower.endsWith('.run.app') ||
+    lower.endsWith('.ai.studio')
+  ) {
+    return true
+  }
+  return false
+}
 
 export function isStaticRelaylessHost (hostname) {
   if (!hostname || typeof hostname !== 'string') return false
   const lower = hostname.trim().toLowerCase().replace(/\.$/, '')
   if (!lower) return false
-  if (lower.endsWith('.github.io')) return true
-  if (lower === 'codin.gg' || lower.endsWith('.codin.gg')) {
-    return !EXPLICIT_CODIN_RELAY_HOST_RE.test(lower)
-  }
-  return false
+  if (EXPLICIT_CODIN_RELAY_HOST_RE.test(lower)) return false
+  return !isDevEmbeddedRelayHost(lower)
 }
 
 export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
@@ -144,10 +167,21 @@ export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
   if (explicitPrimaryUrl !== undefined) {
     const hasPrimary = Boolean(explicitPrimaryUrl)
     if (hasPrimary) {
-      defaults.push({ url: explicitPrimaryUrl, enabled: true, isPrimary: true })
+      defaults.push({
+        url: explicitPrimaryUrl,
+        enabled: true,
+        isPrimary: true,
+        isEmbedded: /\/nostr$/i.test(explicitPrimaryUrl)
+      })
     }
     for (const url of FALLBACK_RELAYS) {
-      defaults.push({ url, enabled: !hasPrimary, isPrimary: false })
+      const isProdPrimary = !hasPrimary && url === PRIMARY_PROD_RELAY
+      defaults.push({
+        url,
+        enabled: !hasPrimary,
+        isPrimary: isProdPrimary,
+        isEmbedded: false
+      })
     }
     return defaults
   }
@@ -162,9 +196,15 @@ export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
       ((loc.protocol === 'http:' || loc.protocol === 'https:') && loc.host))
   )
 
-  if (!hasHttpOrigin) {
+  if (!hasHttpOrigin || !isDevEmbeddedRelayHost(loc.hostname)) {
     for (const url of FALLBACK_RELAYS) {
-      defaults.push({ url, enabled: true, isPrimary: false })
+      const isProdPrimary = url === PRIMARY_PROD_RELAY
+      defaults.push({
+        url,
+        enabled: isProdPrimary,
+        isPrimary: isProdPrimary,
+        isEmbedded: false
+      })
     }
     return defaults
   }
@@ -173,19 +213,20 @@ export function resolveDefaultRelayList (locationLike, explicitPrimaryUrl) {
     ? loc.origin.replace(/^http/i, 'ws')
     : `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}`
   const localRelayUrl = `${wsOrigin}/nostr`
-  const isStaticHost = isStaticRelaylessHost(loc.hostname)
 
   defaults.push({
     url: localRelayUrl,
-    enabled: !isStaticHost,
-    isPrimary: true
+    enabled: true,
+    isPrimary: true,
+    isEmbedded: true
   })
 
   for (const url of FALLBACK_RELAYS) {
     defaults.push({
       url,
-      enabled: isStaticHost,
-      isPrimary: false
+      enabled: false,
+      isPrimary: false,
+      isEmbedded: false
     })
   }
 
@@ -199,6 +240,15 @@ export function computeReconnectBackoffMs (attempt, randomVal = Math.random()) {
   return Math.min(MAX_RECONNECT_MS, Math.max(BASE_RECONNECT_MS, Math.round(exp * jitterFactor)))
 }
 
+function isLegacyEmbeddedStaticRelayUrl (url) {
+  try {
+    const parsed = new URL(url)
+    return parsed.pathname === '/nostr' && !isDevEmbeddedRelayHost(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
   const defaults = resolveDefaultRelayList(locationLike, explicitPrimaryUrl)
 
@@ -209,7 +259,7 @@ function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
     if (!saved || typeof saved !== 'object') return defaults
 
     for (const item of defaults) {
-      if (!item.isPrimary && typeof saved[item.url] === 'boolean') {
+      if (!item.isEmbedded && typeof saved[item.url] === 'boolean') {
         item.enabled = saved[item.url]
       }
     }
@@ -219,12 +269,14 @@ function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
           customEntry &&
           typeof customEntry.url === 'string' &&
           /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(customEntry.url) &&
+          !isLegacyEmbeddedStaticRelayUrl(customEntry.url) &&
           !defaults.some((d) => d.url === customEntry.url)
         ) {
           defaults.push({
             url: customEntry.url,
             enabled: Boolean(customEntry.enabled),
             isPrimary: false,
+            isEmbedded: false,
             isCustom: true
           })
         }
@@ -243,7 +295,7 @@ function saveRelayPrefs (relays) {
     for (const r of relays) {
       if (r.isCustom) {
         map.custom.push({ url: r.url, enabled: r.enabled })
-      } else if (!r.isPrimary) {
+      } else if (!r.isEmbedded) {
         map[r.url] = r.enabled
       }
     }
@@ -280,6 +332,7 @@ export class NostrSignalingPool extends EventTarget {
         url: cfg.url,
         enabled: Boolean(cfg.enabled),
         isPrimary: Boolean(cfg.isPrimary),
+        isEmbedded: Boolean(cfg.isEmbedded),
         isCustom: Boolean(cfg.isCustom),
         state: cfg.enabled ? 'disconnected' : 'disabled',
         ws: null,
@@ -304,6 +357,16 @@ export class NostrSignalingPool extends EventTarget {
     const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
     for (const r of this.relays.values()) {
       if (r.enabled && r.ws && r.ws.readyState === openState) {
+        return true
+      }
+    }
+    return false
+  }
+
+  hasVerifiedOpenRelay () {
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1
+    for (const r of this.relays.values()) {
+      if (r.enabled && r.ws && r.ws.readyState === openState && !r.healthCheckTimer) {
         return true
       }
     }
@@ -484,6 +547,7 @@ export class NostrSignalingPool extends EventTarget {
         url: r.url,
         enabled: r.enabled,
         isPrimary: r.isPrimary,
+        isEmbedded: r.isEmbedded,
         isCustom: r.isCustom,
         state: r.enabled ? r.state : 'disabled',
         rxEvents: r.rxEvents,
@@ -556,6 +620,7 @@ export class NostrSignalingPool extends EventTarget {
       url: trimmed,
       enabled: true,
       isPrimary: false,
+      isEmbedded: false,
       isCustom: true,
       state: 'disconnected',
       ws: null,
@@ -807,7 +872,11 @@ export class NostrSignalingPool extends EventTarget {
   }
 
   async #handleRelayFrame (relay, raw) {
+    const wasProbingHealth = Boolean(relay.healthCheckTimer)
     this.#clearHealthCheckTimer(relay)
+    if (wasProbingHealth) {
+      this.emit('relay-healthy', { url: relay.url })
+    }
     if (typeof raw !== 'string') return
     let tuple
     try {

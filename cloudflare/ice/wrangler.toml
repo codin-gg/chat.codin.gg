@@ -1,0 +1,18 @@
+name = "ice-codin-gg"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+routes = [
+  { pattern = "ice.codin.gg", custom_domain = true }
+]
+
+[vars]
+ALLOWED_ROOT_DOMAIN = "codin.gg"
+TURN_TTL_SECONDS = "14400"
+RATE_LIMIT_PER_MIN = "12"
+RATE_LIMIT_BURST = "12"
+
+# Set Cloudflare Realtime TURN secrets once via Wrangler or Cloudflare Dashboard:
+#   npx wrangler secret put TURN_KEY_ID --config cloudflare/ice/wrangler.toml
+#   npx wrangler secret put TURN_KEY_API_TOKEN --config cloudflare/ice/wrangler.toml

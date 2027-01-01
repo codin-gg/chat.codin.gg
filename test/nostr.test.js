@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import net from 'node:net'
 import { describe, it } from 'node:test'
 
+import iceWorker, { isAllowedIceOrigin } from '../cloudflare/ice/worker.js'
 import nostrWorker, { NostrRelayDurableObject } from '../cloudflare/nostr-worker.js'
 import { createNostrRelay } from '../lib/nostr.js'
 import {
@@ -42,6 +43,7 @@ import {
   decryptRoomSignal,
   encryptRoomSignal,
   getRoomTopicTag,
+  isDevEmbeddedRelayHost,
   isStaticRelaylessHost,
   resolveDefaultRelayList
 } from '../public/js/signaling-nostr.js'
@@ -508,12 +510,21 @@ describe('End-to-end encrypted NIP-01 Nostr WebRTC signaling & gossip ring-buffe
 })
 
 describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper', () => {
-  it('disables local /nostr and enables external relays on chat.codin.gg and *.github.io while keeping /nostr first on localhost and preview hosts', () => {
+  it('omits embedded /nostr and makes wss://nostr.codin.gg primary on production hosts while keeping /nostr first on dev and preview hosts', () => {
     assert.deepEqual(FALLBACK_RELAYS, [
       'wss://nostr.codin.gg',
       'wss://nos.lol',
       'wss://relay.primal.net'
     ])
+
+    assert.equal(isDevEmbeddedRelayHost('localhost'), true)
+    assert.equal(isDevEmbeddedRelayHost('127.0.0.1'), true)
+    assert.equal(isDevEmbeddedRelayHost('[::1]'), true)
+    assert.equal(isDevEmbeddedRelayHost('192.168.1.42'), true)
+    assert.equal(isDevEmbeddedRelayHost('ais-dev-abc123.usercontent.goog'), true)
+    assert.equal(isDevEmbeddedRelayHost('ais-dev-abc123.run.app'), true)
+    assert.equal(isDevEmbeddedRelayHost('chat.codin.gg'), false)
+    assert.equal(isDevEmbeddedRelayHost('codin-gg.github.io'), false)
 
     assert.equal(isStaticRelaylessHost('chat.codin.gg'), true)
     assert.equal(isStaticRelaylessHost('staging.codin.gg'), true)
@@ -533,18 +544,23 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
       host: 'chat.codin.gg',
       hostname: 'chat.codin.gg'
     })
-    assert.equal(staticProd[0].url, 'wss://chat.codin.gg/nostr')
-    assert.equal(staticProd[0].enabled, false)
-    assert.equal(staticProd.filter((r) => !r.isPrimary).every((r) => r.enabled), true)
+    assert.equal(staticProd.some((r) => r.url.endsWith('/nostr')), false)
+    assert.equal(staticProd[0].url, 'wss://nostr.codin.gg')
+    assert.equal(staticProd[0].enabled, true)
+    assert.equal(staticProd[0].isPrimary, true)
+    assert.equal(staticProd[0].isEmbedded, false)
+    assert.equal(staticProd.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
 
     const ghPages = resolveDefaultRelayList({
       protocol: 'https:',
       host: 'org.github.io',
       hostname: 'org.github.io'
     })
-    assert.equal(ghPages[0].enabled, false)
-    assert.equal(ghPages.filter((r) => !r.isPrimary).length, 3)
-    assert.equal(ghPages.filter((r) => !r.isPrimary).every((r) => r.enabled), true)
+    assert.equal(ghPages.length, 3)
+    assert.equal(ghPages.some((r) => r.url.endsWith('/nostr')), false)
+    assert.equal(ghPages[0].url, 'wss://nostr.codin.gg')
+    assert.equal(ghPages[0].enabled, true)
+    assert.equal(ghPages[0].isPrimary, true)
 
     const localDev = resolveDefaultRelayList({
       protocol: 'http:',
@@ -553,6 +569,7 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     })
     assert.equal(localDev[0].url, 'ws://localhost:3000/nostr')
     assert.equal(localDev[0].enabled, true)
+    assert.equal(localDev[0].isEmbedded, true)
     assert.equal(localDev.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
 
     const userContentPreview = resolveDefaultRelayList({
@@ -563,6 +580,7 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     })
     assert.equal(userContentPreview[0].url, 'wss://ais-dev-xyz.usercontent.goog/nostr')
     assert.equal(userContentPreview[0].enabled, true)
+    assert.equal(userContentPreview[0].isEmbedded, true)
     assert.equal(userContentPreview.filter((r) => !r.isPrimary).every((r) => !r.enabled), true)
 
     const previewHost = resolveDefaultRelayList({
@@ -572,6 +590,7 @@ describe('Static GitHub Pages relay defaults & Cloudflare Durable Object wrapper
     })
     assert.equal(previewHost[0].url, 'wss://ais-dev-preview.run.app/nostr')
     assert.equal(previewHost[0].enabled, true)
+    assert.equal(previewHost[0].isEmbedded, true)
   })
 
   it('serves stateless NIP-11/health/426 without waking the DO, rate-limits sockets, persists REQ/CLOSE attachments selectively, and restores kind:30242 presence from SQLite across hibernation', async () => {
@@ -911,16 +930,39 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
     assert.equal(await verifyEnvelope(validEnv), true)
     assert.equal(await verifyEnvelope({ ...validEnv, body: 'x'.repeat(MAX_ENVELOPE_BODY_CHARS + 1) }), false)
 
-    // Default STUN-only ICE config + TURN rejection + exponential jittered backoff [1.5s..60s]
+    // Default STUN ICE config + authenticated TURN pass-through + port 53 filtering + unauthenticated TURN rejection
     assert.deepEqual(resolveIceServers(), [
-      { urls: ['stun:stun.codin.gg:3478', 'stun:stun.cloudflare.com:3478'] }
+      { urls: ['stun:stun.cloudflare.com:3478'] }
     ])
     assert.equal(DEFAULT_ICE_SERVERS.length, 1)
     assert.deepEqual(DEFAULT_ICE_SERVERS[0].urls, [
-      'stun:stun.codin.gg:3478',
       'stun:stun.cloudflare.com:3478'
     ])
-    assert.deepEqual(resolveIceServers([{ urls: 'turn:turn.codin.gg:3478', username: 'u', credential: 'p' }]), [])
+    assert.deepEqual(resolveIceServers([
+      {
+        urls: [
+          'stun:stun.cloudflare.com:3478',
+          'stun:stun.cloudflare.com:53',
+          'turn:turn.cloudflare.com:3478?transport=udp',
+          'turn:turn.cloudflare.com:53?transport=udp',
+          'turns:turn.cloudflare.com:5349?transport=tcp'
+        ],
+        username: 'u1',
+        credential: 'p1'
+      }
+    ]), [
+      {
+        urls: [
+          'stun:stun.cloudflare.com:3478',
+          'turn:turn.cloudflare.com:3478?transport=udp',
+          'turns:turn.cloudflare.com:5349?transport=tcp'
+        ],
+        username: 'u1',
+        credential: 'p1'
+      }
+    ])
+    // TURN without credentials is stripped so RTCPeerConnection never throws InvalidAccessError
+    assert.deepEqual(resolveIceServers([{ urls: 'turn:turn.cloudflare.com:3478?transport=udp' }]), [])
     assert.deepEqual(resolveIceServers([]), [])
 
     assert.equal(computeReconnectBackoffMs(0, 0.5), 1500)
@@ -1248,6 +1290,309 @@ describe('Pass 1 security & protocol regressions: multi-fingerprint SDP, blob MI
       assert.equal(mesh.incomingFiles.size, 0)
     } finally {
       mesh.destroy()
+    }
+  })
+
+  it('mints short-lived Cloudflare TURN credentials on ice.codin.gg, enforces Origin + rate limits, filters port 53, and recovers Wi-Fi -> 5G handoff', async () => {
+    // 1. Origin allowlist checks
+    assert.equal(isAllowedIceOrigin('https://chat.codin.gg', {}), true)
+    assert.equal(isAllowedIceOrigin('https://codin.gg', {}), true)
+    assert.equal(isAllowedIceOrigin('http://localhost:3000', {}), true)
+    assert.equal(isAllowedIceOrigin('', {}), true)
+    assert.equal(isAllowedIceOrigin('https://evil.example.com', {}), false)
+
+    // 2. Health endpoint + unconfigured STUN fallback
+    const healthRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/api/health', {
+        headers: { Accept: 'application/json', Origin: 'https://chat.codin.gg' }
+      }),
+      {}
+    )
+    assert.equal(healthRes.status, 200)
+    assert.deepEqual(await healthRes.json(), {
+      status: 'ok',
+      service: 'ice.codin.gg',
+      turnConfigured: false
+    })
+
+    const fallbackRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: { Origin: 'https://chat.codin.gg' }
+      }),
+      { __rateMap: new Map() }
+    )
+    assert.equal(fallbackRes.status, 200)
+    const fallbackBody = await fallbackRes.json()
+    assert.equal(fallbackBody.relayAvailable, false)
+    assert.deepEqual(fallbackBody.iceServers, [{ urls: ['stun:stun.cloudflare.com:3478'] }])
+
+    // 3. Rejects unauthorized third-party Origin with 403
+    const forbiddenRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: { Origin: 'https://attacker.invalid' }
+      }),
+      { __rateMap: new Map() }
+    )
+    assert.equal(forbiddenRes.status, 403)
+
+    // 4. Mints Cloudflare Realtime TURN credentials and strips port 53 while keeping 3478 & 5349
+    let upstreamUrlCalled = null
+    let upstreamAuthHeader = null
+    const rateMap = new Map()
+    const workerEnv = {
+      TURN_KEY_ID: 'key_cf_123',
+      TURN_KEY_API_TOKEN: 'secret_cf_token',
+      TURN_TTL_SECONDS: '7200',
+      RATE_LIMIT_PER_MIN: '2',
+      RATE_LIMIT_BURST: '2',
+      __rateMap: rateMap,
+      __nowFn: () => 1_700_000_000_000,
+      __fetchImpl: async (url, init) => {
+        upstreamUrlCalled = url
+        upstreamAuthHeader = init?.headers?.Authorization
+        return new Response(JSON.stringify({
+          iceServers: [
+            {
+              urls: [
+                'stun:stun.cloudflare.com:3478',
+                'stun:stun.cloudflare.com:53',
+                'turn:turn.cloudflare.com:3478?transport=udp',
+                'turn:turn.cloudflare.com:53?transport=udp',
+                'turns:turn.cloudflare.com:5349?transport=tcp'
+              ],
+              username: 'ephemeral_user',
+              credential: 'ephemeral_pass'
+            }
+          ]
+        }), { status: 201 })
+      }
+    }
+
+    const turnRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: {
+          Origin: 'https://chat.codin.gg',
+          'CF-Connecting-IP': '203.0.113.42'
+        }
+      }),
+      workerEnv
+    )
+    assert.equal(turnRes.status, 200)
+    assert.equal(
+      upstreamUrlCalled,
+      'https://rtc.live.cloudflare.com/v1/turn/keys/key_cf_123/credentials/generate-ice-servers'
+    )
+    assert.equal(upstreamAuthHeader, 'Bearer secret_cf_token')
+    const turnBody = await turnRes.json()
+    assert.equal(turnBody.relayAvailable, true)
+    assert.equal(turnBody.ttl, 7200)
+    assert.deepEqual(turnBody.iceServers, [
+      {
+        urls: [
+          'stun:stun.cloudflare.com:3478',
+          'turn:turn.cloudflare.com:3478?transport=udp',
+          'turns:turn.cloudflare.com:5349?transport=tcp'
+        ],
+        username: 'ephemeral_user',
+        credential: 'ephemeral_pass'
+      }
+    ])
+
+    // 5. Enforces per-IP token-bucket rate limit (burst 2 -> 3rd immediate call returns 429)
+    const secondRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: { 'CF-Connecting-IP': '203.0.113.42' }
+      }),
+      workerEnv
+    )
+    assert.equal(secondRes.status, 200)
+
+    const limitedRes = await iceWorker.fetch(
+      new Request('https://ice.codin.gg/v1/ice', {
+        headers: { 'CF-Connecting-IP': '203.0.113.42' }
+      }),
+      workerEnv
+    )
+    assert.equal(limitedRes.status, 429)
+    assert.ok(Number(limitedRes.headers.get('Retry-After')) >= 1)
+
+    // 6. PeerMesh Wi-Fi -> 5G handoff: holds ICE restart while old socket is probing, refreshes TURN via ice.codin.gg, and flushes on verified 5G relay
+    class HandoffSignaling extends EventTarget {
+      constructor () {
+        super()
+        this.pubkey = 'c'.repeat(64)
+        this.verifiedOpen = true
+        this.publishedOffers = []
+      }
+
+      hasOpenRelay () { return true }
+      hasVerifiedOpenRelay () { return this.verifiedOpen }
+      getAggregateState () { return 'connected' }
+      getRelaySnapshots () { return [] }
+      connect () {}
+      subscribeRoom () {}
+      unsubscribeRoom () {}
+      rotateSessionKeys () {}
+      destroy () {}
+
+      forceHealthCheckAndReconnect () {
+        // Simulate zombie Wi-Fi WebSocket entering health probe after 5G switch
+        this.verifiedOpen = false
+      }
+
+      async publishRoomPresence () { return true }
+
+      async publishRoomEphemeral (room, payload) {
+        if (payload?.type === 'offer') {
+          this.publishedOffers.push({ room, payload, verifiedAtSend: this.verifiedOpen })
+        }
+        return true
+      }
+    }
+
+    const createdPcConfigs = []
+    function createHandoffRtc () {
+      let idx = 0
+      return (pcConfig) => {
+        idx += 1
+        createdPcConfigs.push(pcConfig)
+        const fp = Array.from({ length: 32 }, () => String(idx).padStart(2, '0')).join(':')
+        const pc = new EventTarget()
+        pc.signalingState = 'stable'
+        pc.iceConnectionState = 'connected'
+        pc.connectionState = 'connected'
+        pc.localDescription = null
+        pc.createDataChannel = (label) => {
+          const dc = new EventTarget()
+          dc.label = label
+          dc.readyState = 'open'
+          dc.bufferedAmount = 0
+          dc.send = () => {}
+          dc.close = () => { dc.readyState = 'closed' }
+          return dc
+        }
+        // Simulate iOS WebKit throwing when upgrading existing PC from STUN-only to STUN+TURN
+        pc.setConfiguration = () => {
+          throw new Error('InvalidModificationError')
+        }
+        pc.restartIce = () => {}
+        pc.createOffer = async (opts) => ({
+          type: 'offer',
+          sdp: `v=0\r\na=fingerprint:sha-256 ${fp}\r\na=ice-options:${opts?.iceRestart ? 'restart' : 'initial'}\r\n`
+        })
+        pc.createAnswer = async () => ({
+          type: 'answer',
+          sdp: `v=0\r\na=fingerprint:sha-256 ${fp}\r\n`
+        })
+        pc.setLocalDescription = async (desc) => {
+          if (desc?.type === 'rollback') {
+            pc.signalingState = 'stable'
+            return
+          }
+          const nextType = desc?.type || (pc.signalingState === 'have-remote-offer' ? 'answer' : 'offer')
+          pc.localDescription = desc || {
+            type: nextType,
+            sdp: `v=0\r\na=fingerprint:sha-256 ${fp}\r\n`
+          }
+          pc.signalingState = nextType === 'offer' ? 'have-local-offer' : 'stable'
+        }
+        pc.setRemoteDescription = async (desc) => {
+          pc.signalingState = desc?.type === 'offer' ? 'have-remote-offer' : 'stable'
+        }
+        pc.close = () => { pc.connectionState = 'closed' }
+        return pc
+      }
+    }
+
+    const localId = await loadOrCreateIdentity()
+    const sig = new HandoffSignaling()
+    let iceFetchCount = 0
+    const handoffMesh = new PeerMesh(localId, {
+      peerId: 'p_5g_0001',
+      signaling: sig,
+      rtcFactory: createHandoffRtc(),
+      iceEndpoint: 'https://ice.codin.gg/v1/ice',
+      fetchImpl: async (url) => {
+        iceFetchCount += 1
+        return iceWorker.fetch(
+          new Request(url, { headers: { Origin: 'https://chat.codin.gg' } }),
+          {
+            ...workerEnv,
+            __rateMap: new Map()
+          }
+        )
+      },
+      pingIntervalMs: 0,
+      statsIntervalMs: 0,
+      presenceIntervalMs: 0,
+      offerTimeoutMs: 0
+    })
+
+    try {
+      handoffMesh.joinRoom('#webrtc')
+      const remoteId = await loadOrCreateIdentity()
+      const remotePeerId = 'p_desk_9999'
+      const remoteFp = Array.from({ length: 32 }, () => 'EE').join(':')
+      const remoteSdp = `v=0\r\na=fingerprint:sha-256 ${remoteFp}\r\n`
+      const remoteProof = await signDtlsProof(remoteId, {
+        from: remotePeerId,
+        to: handoffMesh.localPeerId,
+        room: '#webrtc',
+        dtlsFingerprint: extractSha256Fingerprint(remoteSdp),
+        ts: Date.now()
+      })
+
+      sig.dispatchEvent(new CustomEvent('signal', {
+        detail: {
+          room: '#webrtc',
+          nostrPubkey: 'd'.repeat(64),
+          eventId: 'ev_init_offer',
+          kind: NOSTR_SIGNAL_KIND,
+          createdAt: Math.floor(Date.now() / 1000),
+          relayUrl: 'wss://nostr.codin.gg',
+          payload: {
+            msgId: 'm_init_offer',
+            type: 'offer',
+            room: '#webrtc',
+            from: remotePeerId,
+            to: handoffMesh.localPeerId,
+            pubkey: remoteId.pubkey,
+            nick: 'desk',
+            fingerprint: remoteId.fingerprint,
+            data: { type: 'offer', sdp: remoteSdp },
+            dtlsProof: remoteProof
+          }
+        }
+      }))
+
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      assert.equal(handoffMesh.peers.has(remotePeerId), true)
+      assert.equal(sig.publishedOffers.length, 0)
+
+      // Simulate Wi-Fi -> 5G switch via online event / network interface change:
+      // 1. Relay enters unverified probe state -> offer MUST NOT be sent over zombie Wi-Fi socket
+      sig.forceHealthCheckAndReconnect()
+      const peerBefore = handoffMesh.peers.get(remotePeerId)
+      peerBefore.pendingIceRestart = true
+      await handoffMesh.refreshIceServers({ force: true, reason: '5g-switch' })
+      assert.equal(iceFetchCount, 1)
+      assert.equal(sig.publishedOffers.length, 0)
+
+      // 2. Fresh 5G WebSocket connects -> PeerConnection recreates with newly minted TURN servers and sends offer over verified 5G socket
+      sig.verifiedOpen = true
+      sig.dispatchEvent(new CustomEvent('relay-open', { detail: { url: 'wss://nostr.codin.gg' } }))
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      assert.equal(sig.publishedOffers.length, 1)
+      assert.equal(sig.publishedOffers[0].verifiedAtSend, true)
+      const latestPcConfig = createdPcConfigs[createdPcConfigs.length - 1]
+      assert.ok(
+        latestPcConfig.iceServers.some((s) =>
+          Array.isArray(s.urls) && s.urls.some((u) => u.startsWith('turn:'))
+        )
+      )
+    } finally {
+      handoffMesh.destroy()
     }
   })
 })
