@@ -3,7 +3,7 @@ import {
   finalizeNostrEvent,
   sha256,
   verifyNostrEvent
-} from './schnorr.js'
+} from './core/schnorr.js'
 
 const CHUNK_BYTES = 16384
 

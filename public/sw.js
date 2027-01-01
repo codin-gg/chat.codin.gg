@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chat-codin-gg-v12'
+const CACHE_NAME = 'chat-codin-gg-v13'
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,10 @@ const PRECACHE_ASSETS = [
   './icons/pwa-192x192.png',
   './icons/pwa-512x512.png',
   './icons/pwa-maskable-512x512.png',
+  './js/core/schnorr.js',
+  './js/core/sshsig.js',
+  './js/core/signaling-nostr.js',
+  './js/core/rtc-session.js',
   './js/app.js',
   './js/mesh.js',
   './js/signaling-nostr.js',

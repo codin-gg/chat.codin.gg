@@ -3,7 +3,7 @@ import {
   finalizeNostrEvent,
   sha256,
   verifyNostrEvent
-} from './schnorr.js'
+} from './core/schnorr.js'
 
 let workerInstance = null
 let workerFailed = false

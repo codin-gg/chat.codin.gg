@@ -1,20 +1,53 @@
 import {
-  clearRoomEnvelopes,
-  loadRoomEnvelopes,
-  saveRoomEnvelope
-} from './history.js'
-import { NostrSignalingPool } from './signaling-nostr.js'
+  DEFAULT_ICE_ENDPOINT,
+  DEFAULT_ICE_FETCH_TIMEOUT_MS,
+  DEFAULT_ICE_SERVERS,
+  MIN_ICE_REFRESH_MS,
+  cloneIceServerList,
+  extractAllNormalizedSdpFingerprints,
+  extractSdpFingerprints,
+  extractSha256Fingerprint,
+  fetchRemoteIceServers,
+  hasTurnIceServer,
+  inspectActiveCandidatePair,
+  parseIceCandidate,
+  resolveIceServers,
+  signDtlsProof,
+  verifyDtlsProof
+} from './core/rtc-session.js'
 import {
   base64ToBytes,
   bytesToBase64,
   bytesToHex,
+  computeKeyFingerprints,
   extractEd25519RawFromSpki,
   extractEd25519RawHexFromSpkiBase64,
   hexToBytes,
   parseDelegationChallenge,
   verifyGitHubDelegation
-} from './sshsig.js'
+} from './core/sshsig.js'
+import {
+  clearRoomEnvelopes,
+  loadRoomEnvelopes,
+  saveRoomEnvelope
+} from './history.js'
+import { NostrSignalingPool } from './signaling-nostr.js'
 import { hashArrayBufferSha256Async } from './worker-client.js'
+
+export {
+  DEFAULT_ICE_ENDPOINT,
+  DEFAULT_ICE_SERVERS,
+  extractAllNormalizedSdpFingerprints,
+  extractSdpFingerprints,
+  extractSha256Fingerprint,
+  fetchRemoteIceServers,
+  hasTurnIceServer,
+  inspectActiveCandidatePair,
+  parseIceCandidate,
+  resolveIceServers,
+  signDtlsProof,
+  verifyDtlsProof
+}
 
 const IDENTITY_STORAGE_KEY = 'chat.codin.gg:identity:v1'
 const DELEGATION_STORAGE_KEY = 'chat.codin.gg:delegation:v1'
@@ -27,14 +60,6 @@ const KEYSTORE_DB_NAME = 'chat.codin.gg:keystore:v1'
 const KEYSTORE_STORE_NAME = 'keys'
 const BACKUP_FORMAT_ID = 'chat.codin.gg:identity-backup:v1'
 const BACKUP_PBKDF2_ITERATIONS = 210000
-export const DEFAULT_ICE_ENDPOINT = 'https://ice.codin.gg/v1/ice'
-export const DEFAULT_ICE_SERVERS = Object.freeze([
-  Object.freeze({
-    urls: Object.freeze([
-      'stun:stun.cloudflare.com:3478'
-    ])
-  })
-])
 
 export const SAFE_INLINE_MIMES = Object.freeze([
   'image/png',
@@ -67,15 +92,11 @@ const MAX_ACK_TRACKED_MESSAGES = 1024
 const RELAY_OPEN_DEBOUNCE_MS = 800
 const ICE_DISCONNECTED_RECOVERY_MS = 3500
 const DEFAULT_OFFER_TIMEOUT_MS = 6000
-const DEFAULT_ICE_FETCH_TIMEOUT_MS = 3500
-const MIN_ICE_REFRESH_MS = 60 * 1000
-const BLOCKED_PORT_53_RE = /:53(?:\?|$)/
 const PING_INTERVAL_MS = 3000
 const STATS_INTERVAL_MS = 2500
 const PRESENCE_HEARTBEAT_MS = 25000
 const DEFAULT_GOSSIP_INTERVAL_MS = 30000
 const PEER_STALE_TTL_MS = 80000
-const DTLS_PROOF_MAX_AGE_MS = 5 * 60 * 1000
 const GOSSIP_BATCH_SIZE = 25
 const DEFAULT_DC_RATE_LIMIT_PER_SEC = 45
 const DEFAULT_TEL_RATE_LIMIT_PER_SEC = 25
@@ -120,157 +141,6 @@ export function sanitizeFileMime (rawMime) {
   if (typeof rawMime !== 'string') return 'application/octet-stream'
   const essence = rawMime.split(';')[0].trim().toLowerCase()
   return SAFE_INLINE_MIME_SET.has(essence) ? essence : 'application/octet-stream'
-}
-
-function isValidIceServerUrl (url) {
-  if (typeof url !== 'string') return false
-  const trimmed = url.trim()
-  if (!trimmed || BLOCKED_PORT_53_RE.test(trimmed)) return false
-  return /^(?:stuns?|turns?):[^\s]+$/i.test(trimmed)
-}
-
-function isTurnServerUrl (url) {
-  return typeof url === 'string' && /^turns?:/i.test(url.trim())
-}
-
-function cloneIceServerList (list) {
-  return list.map((entry) => {
-    const copy = {
-      urls: Array.isArray(entry.urls) ? [...entry.urls] : entry.urls
-    }
-    if (typeof entry.username === 'string') copy.username = entry.username
-    if (typeof entry.credential === 'string') copy.credential = entry.credential
-    return copy
-  })
-}
-
-export function resolveIceServers (customOverride = null) {
-  if (customOverride === null || customOverride === undefined) {
-    return cloneIceServerList(DEFAULT_ICE_SERVERS)
-  }
-
-  const candidateList = Array.isArray(customOverride)
-    ? customOverride
-    : (Array.isArray(customOverride?.iceServers) ? customOverride.iceServers : null)
-
-  if (!candidateList) {
-    return cloneIceServerList(DEFAULT_ICE_SERVERS)
-  }
-
-  const servers = []
-  const seenKeyedUrls = new Set()
-
-  for (const entry of candidateList) {
-    if (!entry || typeof entry !== 'object') continue
-    const rawUrls = Array.isArray(entry.urls)
-      ? entry.urls
-      : (typeof entry.urls === 'string' ? [entry.urls] : [])
-
-    const validUrls = rawUrls
-      .filter(isValidIceServerUrl)
-      .map((u) => u.trim())
-
-    if (validUrls.length === 0) continue
-
-    const username = typeof entry.username === 'string' ? entry.username.trim() : ''
-    const credential = typeof entry.credential === 'string' ? entry.credential.trim() : ''
-    const hasTurnCreds = Boolean(username && credential)
-
-    const stunUrls = []
-    const turnUrls = []
-
-    for (const u of validUrls) {
-      if (isTurnServerUrl(u)) {
-        if (!hasTurnCreds) continue
-        const dedupeKey = `${username}@${u}`
-        if (seenKeyedUrls.has(dedupeKey)) continue
-        seenKeyedUrls.add(dedupeKey)
-        turnUrls.push(u)
-      } else {
-        if (seenKeyedUrls.has(u)) continue
-        seenKeyedUrls.add(u)
-        stunUrls.push(u)
-      }
-    }
-
-    if (hasTurnCreds && turnUrls.length > 0) {
-      const combined = [...stunUrls, ...turnUrls]
-      servers.push({
-        urls: combined.length === 1 ? combined[0] : combined,
-        username,
-        credential
-      })
-    } else if (stunUrls.length > 0) {
-      servers.push({
-        urls: stunUrls.length === 1 ? stunUrls[0] : stunUrls
-      })
-    }
-  }
-
-  return servers
-}
-
-export function hasTurnIceServer (iceServers) {
-  if (!Array.isArray(iceServers)) return false
-  for (const entry of iceServers) {
-    if (!entry || typeof entry !== 'object') continue
-    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls]
-    if (urls.some(isTurnServerUrl)) return true
-  }
-  return false
-}
-
-export async function fetchRemoteIceServers (endpointUrl, options = {}) {
-  if (!endpointUrl || typeof endpointUrl !== 'string') return null
-  const fetchFn = options.fetchImpl || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null)
-  if (!fetchFn) return null
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_ICE_FETCH_TIMEOUT_MS
-  const controller = typeof AbortController === 'function' ? new AbortController() : null
-  let timer = null
-  if (controller && timeoutMs > 0) {
-    timer = setTimeout(() => controller.abort(), timeoutMs)
-    timer?.unref?.()
-  }
-
-  const headers = { Accept: 'application/json' }
-  if (typeof options.authToken === 'string' && options.authToken.trim()) {
-    headers.Authorization = `Bearer ${options.authToken.trim()}`
-  }
-
-  try {
-    const response = await fetchFn(endpointUrl, {
-      method: 'GET',
-      headers,
-      cache: 'no-store',
-      credentials: 'omit',
-      signal: controller ? controller.signal : undefined
-    })
-    if (!response || !response.ok) return null
-    const payload = await response.json()
-    const resolved = resolveIceServers(payload?.iceServers ?? payload)
-    if (resolved.length === 0) return null
-    const rawTtl = Number(payload?.ttl)
-    const ttlSeconds = Number.isFinite(rawTtl) && rawTtl >= 60 ? Math.floor(rawTtl) : 3600
-    return {
-      iceServers: resolved,
-      ttlSeconds,
-      relayAvailable: hasTurnIceServer(resolved)
-    }
-  } catch {
-    return null
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-async function computeKeyFingerprints (spkiBytes) {
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', spkiBytes)
-  const hex = bytesToHex(new Uint8Array(digest))
-  return {
-    short: hex.slice(0, 4),
-    full: hex.slice(0, 32).match(/.{2}/g).join(':')
-  }
 }
 
 async function generateKeyMaterial () {
@@ -891,147 +761,6 @@ export async function verifyPresencePayload (payload) {
     return await globalThis.crypto.subtle.verify(verifyAlg, publicKey, sigBytes, data)
   } catch {
     return false
-  }
-}
-
-function normalizeFingerprintValue (raw) {
-  return String(raw || '').trim().replace(/\s+/g, ' ').toLowerCase()
-}
-
-export function extractAllNormalizedSdpFingerprints (sdp) {
-  if (typeof sdp !== 'string') return []
-  const matches = []
-  const lines = sdp.split(/\r?\n/)
-  for (const line of lines) {
-    const match = line.match(/^\s*a=fingerprint:(.*)$/i)
-    if (match) {
-      matches.push(normalizeFingerprintValue(match[1]))
-    }
-  }
-  return matches
-}
-
-export function extractSdpFingerprints (sdp) {
-  return [...new Set(extractAllNormalizedSdpFingerprints(sdp))]
-}
-
-export function extractSha256Fingerprint (sdp) {
-  const all = extractAllNormalizedSdpFingerprints(sdp)
-  if (all.length === 0) return null
-  const first = all[0]
-  if (!first.startsWith('sha-256 ')) return null
-  for (let i = 1; i < all.length; i++) {
-    if (all[i] !== first) {
-      return null
-    }
-  }
-  return first
-}
-
-function canonicalDtlsProofBytes ({ from, to, room, dtlsFingerprint, ts }) {
-  return textEncoder.encode(JSON.stringify({
-    from,
-    to,
-    room,
-    dtlsFingerprint: normalizeFingerprintValue(dtlsFingerprint),
-    ts
-  }))
-}
-
-export async function signDtlsProof (identity, { from, to, room, dtlsFingerprint, ts = Date.now() }) {
-  const normalizedFp = normalizeFingerprintValue(dtlsFingerprint)
-  const payload = { from, to, room, dtlsFingerprint: normalizedFp, ts }
-  const data = canonicalDtlsProofBytes(payload)
-  const signParams = identity.alg === 'Ed25519'
-    ? { name: 'Ed25519' }
-    : { name: 'ECDSA', hash: 'SHA-256' }
-  const sigBuf = await globalThis.crypto.subtle.sign(signParams, identity.privateKey, data)
-  return {
-    ...payload,
-    alg: identity.alg,
-    pubkey: identity.pubkey,
-    sig: bytesToBase64(new Uint8Array(sigBuf))
-  }
-}
-
-export async function verifyDtlsProof (proof, {
-  expectedFrom,
-  expectedTo,
-  expectedRoom,
-  remoteSdp,
-  expectedPubkey = null,
-  nowMs = Date.now()
-}) {
-  const allRemoteFingerprints = extractAllNormalizedSdpFingerprints(remoteSdp)
-  if (allRemoteFingerprints.length === 0 || !allRemoteFingerprints.some((fp) => fp.startsWith('sha-256 '))) {
-    return { valid: false, error: 'Remote SDP missing a=fingerprint:sha-256' }
-  }
-  if (!proof || typeof proof !== 'object') {
-    return { valid: false, error: 'Missing signed DTLS fingerprint proof (possible MITM)' }
-  }
-  if (proof.from !== expectedFrom || proof.to !== expectedTo || proof.room !== expectedRoom) {
-    return { valid: false, error: 'DTLS proof routing tuple (from/to/room) mismatch' }
-  }
-  if (typeof proof.ts !== 'number' || Math.abs(nowMs - proof.ts) > DTLS_PROOF_MAX_AGE_MS) {
-    return { valid: false, error: 'DTLS proof timestamp expired or out of window' }
-  }
-
-  const normalizedProofFp = normalizeFingerprintValue(proof.dtlsFingerprint)
-  if (!normalizedProofFp.startsWith('sha-256 ')) {
-    return { valid: false, error: 'DTLS proof must bind a sha-256 fingerprint' }
-  }
-  if (allRemoteFingerprints.some((fp) => fp !== normalizedProofFp)) {
-    return {
-      valid: false,
-      error: 'DTLS fingerprint mismatch (SDP != signed proof)'
-    }
-  }
-  if (expectedPubkey && proof.pubkey !== expectedPubkey) {
-    return { valid: false, error: 'DTLS proof signing key does not match peer identity key' }
-  }
-  if (!proof.pubkey || !proof.sig || !proof.alg) {
-    return { valid: false, error: 'Incomplete DTLS proof signature fields' }
-  }
-
-  try {
-    const spkiBytes = base64ToBytes(proof.pubkey)
-    const importAlg = proof.alg === 'Ed25519'
-      ? { name: 'Ed25519' }
-      : { name: 'ECDSA', namedCurve: 'P-256' }
-    const verifyAlg = proof.alg === 'Ed25519'
-      ? { name: 'Ed25519' }
-      : { name: 'ECDSA', hash: 'SHA-256' }
-    const publicKey = await globalThis.crypto.subtle.importKey('spki', spkiBytes, importAlg, false, ['verify'])
-    const sigBytes = base64ToBytes(proof.sig)
-    const data = canonicalDtlsProofBytes(proof)
-    const ok = await globalThis.crypto.subtle.verify(verifyAlg, publicKey, sigBytes, data)
-    if (!ok) {
-      return { valid: false, error: 'Invalid Ed25519 signature on DTLS fingerprint proof' }
-    }
-    return {
-      valid: true,
-      dtlsFingerprint: normalizedProofFp,
-      pubkey: proof.pubkey
-    }
-  } catch (err) {
-    return { valid: false, error: `DTLS proof verification failed: ${err.message}` }
-  }
-}
-
-export function parseIceCandidate (candidateStr) {
-  if (typeof candidateStr !== 'string' || !candidateStr) return null
-  const parts = candidateStr.replace(/^candidate:/, '').trim().split(/\s+/)
-  if (parts.length < 8) return null
-  const typIdx = parts.indexOf('typ')
-  const candidateType = typIdx !== -1 && parts[typIdx + 1] ? parts[typIdx + 1] : 'unknown'
-  return {
-    foundation: parts[0],
-    component: parts[1] === '1' ? 'rtp' : parts[1],
-    protocol: (parts[2] || '').toLowerCase(),
-    priority: Number(parts[3]) || 0,
-    address: parts[4] || '',
-    port: Number(parts[5]) || 0,
-    type: candidateType
   }
 }
 
@@ -4522,38 +4251,16 @@ export class PeerMesh extends EventTarget {
   async #pollRtcStats () {
     for (const peer of this.peers.values()) {
       if (peer.pc.connectionState === 'closed' || typeof peer.pc.getStats !== 'function') continue
-      try {
-        const stats = await peer.pc.getStats()
-        const localCandidates = new Map()
-        const remoteCandidates = new Map()
-        let selectedPair = null
-
-        for (const report of stats.values()) {
-          if (report.type === 'local-candidate') {
-            localCandidates.set(report.id, report)
-          } else if (report.type === 'remote-candidate') {
-            remoteCandidates.set(report.id, report)
-          } else if (report.type === 'candidate-pair' && (report.nominated || report.state === 'succeeded')) {
-            if (!selectedPair || report.nominated) {
-              selectedPair = report
-            }
-          }
-        }
-
-        if (selectedPair) {
-          const local = localCandidates.get(selectedPair.localCandidateId)
-          const remote = remoteCandidates.get(selectedPair.remoteCandidateId)
-          const label = [local?.candidateType, remote?.candidateType].filter(Boolean).join(' -> ')
-          if (label && label !== peer.selectedCandidateType) {
-            peer.selectedCandidateType = label
-            this.logWire('ICE', `Selected pair (${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)}): ${label}`, {
-              peerId: peer.peerId
-            })
-            this.emit('peers-changed', { peerId: peer.peerId })
-          }
-        }
-      } catch {
-        // Ignore transient getStats errors
+      const pathInfo = await inspectActiveCandidatePair(peer.pc)
+      if (pathInfo.pairLabel && pathInfo.pairLabel !== peer.selectedCandidateType) {
+        peer.selectedCandidateType = pathInfo.pairLabel
+        peer.isRelayPath = pathInfo.isRelay
+        this.logWire('ICE', `Selected pair (${this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint)}): ${pathInfo.pairLabel}`, {
+          peerId: peer.peerId,
+          candidateType: pathInfo.candidateType,
+          isRelay: pathInfo.isRelay
+        })
+        this.emit('peers-changed', { peerId: peer.peerId })
       }
     }
   }
