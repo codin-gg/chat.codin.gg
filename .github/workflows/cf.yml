@@ -122,7 +122,6 @@ jobs:
         env:
           KEY_ID: ${{ secrets.CLOUDFLARE_TURN_TOKEN_ID || secrets.TURN_KEY_ID }}
           KEY_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_KEY || secrets.CLOUDFLARE_TURN_API_TOKEN || secrets.TURN_KEY_API_TOKEN }}
-          AUTH_TOKEN: ${{ secrets.ICE_AUTH_TOKEN }}
         run: |
           if [ -n "$KEY_ID" ] && [ -n "$KEY_TOKEN" ]; then
             echo "turn_enabled=true" >> "$GITHUB_OUTPUT"
@@ -130,31 +129,9 @@ jobs:
             echo "turn_enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice::CLOUDFLARE_TURN_TOKEN_ID or CLOUDFLARE_TURN_API_KEY not set in GitHub Secrets; deploying ice.codin.gg in STUN-only fallback mode."
           fi
-          if [ -n "$AUTH_TOKEN" ]; then
-            echo "auth_enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "auth_enabled=false" >> "$GITHUB_OUTPUT"
-          fi
 
-      - name: Deploy ice.codin.gg Worker (with TURN + ICE_AUTH_TOKEN secrets)
-        if: steps.cf.outputs.enabled == 'true' && steps.targets.outputs.ice == 'true' && steps.turn.outputs.turn_enabled == 'true' && steps.turn.outputs.auth_enabled == 'true'
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: cloudflare/ice
-          command: deploy
-          secrets: |
-            TURN_KEY_ID
-            TURN_KEY_API_TOKEN
-            ICE_AUTH_TOKEN
-        env:
-          TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_TOKEN_ID || secrets.TURN_KEY_ID }}
-          TURN_KEY_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_KEY || secrets.CLOUDFLARE_TURN_API_TOKEN || secrets.TURN_KEY_API_TOKEN }}
-          ICE_AUTH_TOKEN: ${{ secrets.ICE_AUTH_TOKEN }}
-
-      - name: Deploy ice.codin.gg Worker (with TURN secrets)
-        if: steps.cf.outputs.enabled == 'true' && steps.targets.outputs.ice == 'true' && steps.turn.outputs.turn_enabled == 'true' && steps.turn.outputs.auth_enabled != 'true'
+      - name: Deploy ice.codin.gg WebRTC STUN/TURN Worker
+        if: steps.cf.outputs.enabled == 'true' && steps.targets.outputs.ice == 'true' && steps.turn.outputs.turn_enabled == 'true'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

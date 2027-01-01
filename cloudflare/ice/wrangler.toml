@@ -20,5 +20,3 @@ RATE_LIMIT_BURST = "6"
 #   Manual Wrangler:
 #     npx wrangler secret put TURN_KEY_ID --config cloudflare/ice/wrangler.toml
 #     npx wrangler secret put TURN_KEY_API_TOKEN --config cloudflare/ice/wrangler.toml
-# Optional bearer secret for headless Node daemons (gg-done) when requesting TURN without a browser Origin:
-#   npx wrangler secret put ICE_AUTH_TOKEN --config cloudflare/ice/wrangler.toml

@@ -535,7 +535,7 @@ export function parseCliArgs (argv, env = process.env) {
 
   if (disableIceEndpoint) {
     iceEndpoint = null
-  } else if (iceEndpoint === undefined && usesRemoteWss) {
+  } else if (iceEndpoint === undefined && usesRemoteWss && iceAuthToken) {
     iceEndpoint = DEFAULT_ICE_ENDPOINT
   }
 
