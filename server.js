@@ -45,6 +45,20 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2'
 }
 
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "worker-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' blob: data:",
+  "connect-src 'self' https://ice.codin.gg https://api.github.com wss: ws:",
+  "manifest-src 'self'",
+  "media-src 'none'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'"
+].join('; ')
+
 export function normalizeRoom (raw) {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim().toLowerCase()
@@ -183,7 +197,11 @@ export function createSignalingServer (options = {}) {
         'Content-Length': content.length,
         'Cache-Control': 'no-cache',
         'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer'
+        'Referrer-Policy': 'no-referrer',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()'
+      }
+      if (ext === '.html') {
+        headers['Content-Security-Policy'] = CONTENT_SECURITY_POLICY
       }
       if (path.basename(targetFile) === 'sw.js') {
         headers['Service-Worker-Allowed'] = '/'

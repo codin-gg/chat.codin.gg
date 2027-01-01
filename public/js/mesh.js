@@ -20,6 +20,13 @@ const IDENTITY_STORAGE_KEY = 'chat.codin.gg:identity:v1'
 const DELEGATION_STORAGE_KEY = 'chat.codin.gg:delegation:v1'
 const SESSION_PEER_ID_KEY = 'chat.codin.gg:peerId:v2'
 const ICE_ENDPOINT_STORAGE_KEY = 'chat.codin.gg:ice-endpoint:v1'
+const ICE_TRANSPORT_POLICY_KEY = 'chat.codin.gg:ice-policy:v1'
+const BLOCKED_PEERS_STORAGE_KEY = 'chat.codin.gg:blocked:v1'
+const PRIVATE_ROOMS_STORAGE_KEY = 'chat.codin.gg:private-rooms:v1'
+const KEYSTORE_DB_NAME = 'chat.codin.gg:keystore:v1'
+const KEYSTORE_STORE_NAME = 'keys'
+const BACKUP_FORMAT_ID = 'chat.codin.gg:identity-backup:v1'
+const BACKUP_PBKDF2_ITERATIONS = 210000
 export const DEFAULT_ICE_ENDPOINT = 'https://ice.codin.gg/v1/ice'
 export const DEFAULT_ICE_SERVERS = Object.freeze([
   Object.freeze({
@@ -45,12 +52,18 @@ export const MAX_ACTIVE_TRANSFERS_PER_PEER = 1
 export const MAX_ACTIVE_TRANSFERS_GLOBAL = 4
 export const FILE_TRANSFER_INACTIVITY_MS = 60 * 1000
 export const MAX_ENVELOPE_BODY_CHARS = 32768
+export const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+export const DEFAULT_MAX_DIRECT_PEERS_PER_ROOM = 10
+export const DEFAULT_ENVELOPE_TTL = 2
+export const ALLOWED_REACTION_EMOJIS = Object.freeze(['👍', '❤️', '😂', '🎉', '👀'])
 const MAX_GOSSIP_IDS = 500
 const MAX_GOSSIP_BACKFILL_BATCH = 50
 const MAX_KNOWN_ENVELOPE_IDS_PER_ROOM = 1000
 const MAX_VERIFIED_CLAIMS_CACHE = 512
 const MAX_SEEN_SIGNAL_MSG_IDS = 4096
 const MAX_PRESENCE_TS_TRACKED = 1024
+const MAX_PEER_PUBKEY_BINDINGS = 2048
+const MAX_ACK_TRACKED_MESSAGES = 1024
 const RELAY_OPEN_DEBOUNCE_MS = 800
 const ICE_DISCONNECTED_RECOVERY_MS = 3500
 const DEFAULT_OFFER_TIMEOUT_MS = 6000
@@ -60,11 +73,36 @@ const BLOCKED_PORT_53_RE = /:53(?:\?|$)/
 const PING_INTERVAL_MS = 3000
 const STATS_INTERVAL_MS = 2500
 const PRESENCE_HEARTBEAT_MS = 25000
+const DEFAULT_GOSSIP_INTERVAL_MS = 30000
 const PEER_STALE_TTL_MS = 80000
 const DTLS_PROOF_MAX_AGE_MS = 5 * 60 * 1000
 const GOSSIP_BATCH_SIZE = 25
+const DEFAULT_DC_RATE_LIMIT_PER_SEC = 45
+const DEFAULT_TEL_RATE_LIMIT_PER_SEC = 25
 
 const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+const memoryKeystore = new Map()
+
+export function isValidEnvelopeTimestamp (ts, nowMs = Date.now()) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return false
+  return ts <= nowMs + MAX_FUTURE_SKEW_MS
+}
+
+export function isDmRoom (room) {
+  return typeof room === 'string' && /^@dm:[0-9a-f]{4,16}:[0-9a-f]{4,16}$/i.test(room)
+}
+
+export function buildDmRoomId (fpA, fpB) {
+  const cleanA = String(fpA || '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16) || '0000'
+  const cleanB = String(fpB || '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16) || '0000'
+  const pair = [cleanA, cleanB].sort()
+  return `@dm:${pair[0]}:${pair[1]}`
+}
+
+export function isPrivateChannelName (room) {
+  return typeof room === 'string' && /^#priv-[a-z0-9_-]{6,40}$/i.test(room)
+}
 
 function randomHex (byteLength = 8) {
   const buf = new Uint8Array(byteLength)
@@ -248,7 +286,6 @@ async function generateKeyMaterial () {
     ])
     return {
       alg: 'Ed25519',
-      keyPair,
       spkiBytes: new Uint8Array(spki),
       pkcs8Bytes: new Uint8Array(pkcs8)
     }
@@ -264,26 +301,131 @@ async function generateKeyMaterial () {
     ])
     return {
       alg: 'ECDSA-P256',
-      keyPair,
       spkiBytes: new Uint8Array(spki),
       pkcs8Bytes: new Uint8Array(pkcs8)
     }
   }
 }
 
-async function importStoredKeys (alg, spkiB64, pkcs8B64) {
-  const spkiBytes = base64ToBytes(spkiB64)
-  const pkcs8Bytes = base64ToBytes(pkcs8B64)
-  const algorithm = alg === 'Ed25519'
+function getKeyImportAlg (alg) {
+  return alg === 'Ed25519'
     ? { name: 'Ed25519' }
     : { name: 'ECDSA', namedCurve: 'P-256' }
+}
 
-  const [publicKey, privateKey] = await Promise.all([
+function hasIndexedDbKeystore () {
+  return typeof indexedDB !== 'undefined' && indexedDB !== null && typeof indexedDB.open === 'function'
+}
+
+function openKeystoreDb () {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(KEYSTORE_DB_NAME, 1)
+    req.onupgradeneeded = () => {
+      const db = req.result
+      if (!db.objectStoreNames.contains(KEYSTORE_STORE_NAME)) {
+        db.createObjectStore(KEYSTORE_STORE_NAME)
+      }
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB keystore'))
+  })
+}
+
+async function readKeystoreRecord (spkiB64) {
+  if (hasIndexedDbKeystore()) {
+    try {
+      const db = await openKeystoreDb()
+      const record = await new Promise((resolve, reject) => {
+        const tx = db.transaction(KEYSTORE_STORE_NAME, 'readonly')
+        const req = tx.objectStore(KEYSTORE_STORE_NAME).get(spkiB64)
+        req.onsuccess = () => resolve(req.result || null)
+        req.onerror = () => reject(req.error)
+      })
+      db.close()
+      if (record) return record
+    } catch {
+      // Fallback to in-memory keystore if IndexedDB is blocked in private mode
+    }
+  }
+  return memoryKeystore.get(spkiB64) || null
+}
+
+async function writeKeystoreRecord (spkiB64, record) {
+  memoryKeystore.set(spkiB64, record)
+  if (hasIndexedDbKeystore()) {
+    try {
+      const db = await openKeystoreDb()
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(KEYSTORE_STORE_NAME, 'readwrite')
+        tx.objectStore(KEYSTORE_STORE_NAME).put(record, spkiB64)
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+      })
+      db.close()
+    } catch {
+      // Keep memoryKeystore copy if IndexedDB write fails
+    }
+  }
+}
+
+async function buildAndStoreNonExtractableKeyRecord (alg, spkiBytes, pkcs8Bytes) {
+  const algorithm = getKeyImportAlg(alg)
+  const [publicKey, privateKey, deviceWrapKey] = await Promise.all([
     globalThis.crypto.subtle.importKey('spki', spkiBytes, algorithm, true, ['verify']),
-    globalThis.crypto.subtle.importKey('pkcs8', pkcs8Bytes, algorithm, true, ['sign'])
+    globalThis.crypto.subtle.importKey('pkcs8', pkcs8Bytes, algorithm, false, ['sign']),
+    globalThis.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
   ])
+  const wrapIv = new Uint8Array(12)
+  globalThis.crypto.getRandomValues(wrapIv)
+  const wrappedBuf = await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: wrapIv },
+    deviceWrapKey,
+    pkcs8Bytes
+  )
+  const spkiB64 = bytesToBase64(spkiBytes)
+  const keystoreRecord = {
+    alg,
+    spki: spkiB64,
+    publicKey,
+    privateKey,
+    deviceWrapKey,
+    wrapIv,
+    wrappedPkcs8: new Uint8Array(wrappedBuf),
+    createdAt: Date.now()
+  }
+  await writeKeystoreRecord(spkiB64, keystoreRecord)
+  return { publicKey, privateKey, spkiB64 }
+}
 
-  return { publicKey, privateKey, spkiBytes }
+function writePublicIdentityMetadata (record) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const cleanRecord = {
+        nick: record.nick,
+        alg: record.alg,
+        spki: record.spki,
+        createdAt: record.createdAt || Date.now()
+      }
+      localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(cleanRecord))
+    }
+  } catch {
+    // Ignore storage quota or private mode
+  }
+}
+
+async function buildIdentityObject ({ nick, alg, spkiBytes, spkiB64, publicKey, privateKey }) {
+  const fp = await computeKeyFingerprints(spkiBytes)
+  const rawEd = extractEd25519RawFromSpki(spkiBytes)
+  return {
+    nick: (nick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon',
+    alg,
+    pubkey: spkiB64,
+    sessionPubkeyHex: rawEd ? bytesToHex(rawEd) : null,
+    fingerprint: fp.short,
+    fullFingerprint: fp.full,
+    publicKey,
+    privateKey
+  }
 }
 
 export async function loadOrCreateIdentity () {
@@ -292,23 +434,53 @@ export async function loadOrCreateIdentity () {
       const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
       if (raw) {
         const parsed = JSON.parse(raw)
-        if (parsed && parsed.spki && parsed.pkcs8 && parsed.alg) {
-          const { publicKey, privateKey, spkiBytes } = await importStoredKeys(
-            parsed.alg,
-            parsed.spki,
-            parsed.pkcs8
-          )
-          const fp = await computeKeyFingerprints(spkiBytes)
-          const rawEd = extractEd25519RawFromSpki(spkiBytes)
-          return {
-            nick: (parsed.nick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon',
-            alg: parsed.alg,
-            pubkey: parsed.spki,
-            sessionPubkeyHex: rawEd ? bytesToHex(rawEd) : null,
-            fingerprint: fp.short,
-            fullFingerprint: fp.full,
-            publicKey,
-            privateKey
+        if (parsed && parsed.spki && parsed.alg) {
+          const spkiBytes = base64ToBytes(parsed.spki)
+
+          if (typeof parsed.pkcs8 === 'string' && parsed.pkcs8) {
+            const pkcs8Bytes = base64ToBytes(parsed.pkcs8)
+            try {
+              const { publicKey, privateKey, spkiB64 } = await buildAndStoreNonExtractableKeyRecord(
+                parsed.alg,
+                spkiBytes,
+                pkcs8Bytes
+              )
+              writePublicIdentityMetadata({
+                nick: parsed.nick,
+                alg: parsed.alg,
+                spki: spkiB64,
+                createdAt: parsed.createdAt
+              })
+              return await buildIdentityObject({
+                nick: parsed.nick,
+                alg: parsed.alg,
+                spkiBytes,
+                spkiB64,
+                publicKey,
+                privateKey
+              })
+            } finally {
+              pkcs8Bytes.fill(0)
+            }
+          }
+
+          const stored = await readKeystoreRecord(parsed.spki)
+          if (stored && stored.privateKey) {
+            const publicKey = stored.publicKey || await globalThis.crypto.subtle.importKey(
+              'spki',
+              spkiBytes,
+              getKeyImportAlg(parsed.alg),
+              true,
+              ['verify']
+            )
+            return await buildIdentityObject({
+              nick: parsed.nick,
+              alg: parsed.alg,
+              spkiBytes,
+              spkiB64: parsed.spki,
+              publicKey,
+              privateKey: stored.privateKey
+            })
           }
         }
       }
@@ -322,38 +494,199 @@ export async function loadOrCreateIdentity () {
 
 export async function rotateIdentity (preserveNick) {
   const material = await generateKeyMaterial()
-  const fp = await computeKeyFingerprints(material.spkiBytes)
-  const rawEd = extractEd25519RawFromSpki(material.spkiBytes)
   const nick = (preserveNick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon'
-  const spkiB64 = bytesToBase64(material.spkiBytes)
-  const pkcs8B64 = bytesToBase64(material.pkcs8Bytes)
-
-  const record = {
-    nick,
-    alg: material.alg,
-    spki: spkiB64,
-    pkcs8: pkcs8B64,
-    createdAt: Date.now()
-  }
-
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(record))
-      localStorage.removeItem(DELEGATION_STORAGE_KEY)
-    }
-  } catch {
-    // Ignore storage quota or private mode
+    const { publicKey, privateKey, spkiB64 } = await buildAndStoreNonExtractableKeyRecord(
+      material.alg,
+      material.spkiBytes,
+      material.pkcs8Bytes
+    )
+    writePublicIdentityMetadata({
+      nick,
+      alg: material.alg,
+      spki: spkiB64,
+      createdAt: Date.now()
+    })
+    clearStoredDelegation()
+    return await buildIdentityObject({
+      nick,
+      alg: material.alg,
+      spkiBytes: material.spkiBytes,
+      spkiB64,
+      publicKey,
+      privateKey
+    })
+  } finally {
+    material.pkcs8Bytes.fill(0)
+  }
+}
+
+async function deriveBackupAesKey (passphrase, saltBytes, iterations = BACKUP_PBKDF2_ITERATIONS) {
+  const baseKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  )
+  return globalThis.crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: saltBytes,
+      iterations
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  )
+}
+
+export async function exportEncryptedIdentityBackup (identity, passphrase, options = {}) {
+  if (!identity || !identity.pubkey || !identity.alg) {
+    throw new Error('Invalid identity object')
+  }
+  if (typeof passphrase !== 'string' || passphrase.length < 8) {
+    throw new Error('Backup passphrase must be at least 8 characters')
   }
 
-  return {
-    nick,
-    alg: material.alg,
-    pubkey: spkiB64,
-    sessionPubkeyHex: rawEd ? bytesToHex(rawEd) : null,
-    fingerprint: fp.short,
-    fullFingerprint: fp.full,
-    publicKey: material.keyPair.publicKey,
-    privateKey: material.keyPair.privateKey
+  let pkcs8Bytes = null
+  try {
+    const stored = await readKeystoreRecord(identity.pubkey)
+    if (stored && stored.deviceWrapKey && stored.wrappedPkcs8 && stored.wrapIv) {
+      const unwrapped = await globalThis.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: stored.wrapIv },
+        stored.deviceWrapKey,
+        stored.wrappedPkcs8
+      )
+      pkcs8Bytes = new Uint8Array(unwrapped)
+    } else if (identity.privateKey?.extractable) {
+      const exported = await globalThis.crypto.subtle.exportKey('pkcs8', identity.privateKey)
+      pkcs8Bytes = new Uint8Array(exported)
+    } else {
+      throw new Error('Private key is non-extractable and has no keystore wrap record')
+    }
+
+    const iterations = Number.isInteger(options.iterations) && options.iterations >= 10000
+      ? options.iterations
+      : BACKUP_PBKDF2_ITERATIONS
+    const salt = new Uint8Array(16)
+    const iv = new Uint8Array(12)
+    globalThis.crypto.getRandomValues(salt)
+    globalThis.crypto.getRandomValues(iv)
+
+    const aesKey = await deriveBackupAesKey(passphrase, salt, iterations)
+    const delegation = loadStoredDelegation(identity)
+    const plaintextObj = {
+      nick: identity.nick,
+      alg: identity.alg,
+      spki: identity.pubkey,
+      pkcs8: bytesToBase64(pkcs8Bytes),
+      delegation: delegation || null
+    }
+    const aad = textEncoder.encode(`${BACKUP_FORMAT_ID}:${identity.alg}:${identity.pubkey}`)
+    const cipherBuf = await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      aesKey,
+      textEncoder.encode(JSON.stringify(plaintextObj))
+    )
+
+    return {
+      format: BACKUP_FORMAT_ID,
+      kdf: 'PBKDF2-HMAC-SHA256',
+      cipher: 'AES-256-GCM',
+      iterations,
+      alg: identity.alg,
+      spki: identity.pubkey,
+      fingerprint: identity.fingerprint,
+      nick: identity.nick,
+      salt: bytesToBase64(salt),
+      iv: bytesToBase64(iv),
+      ciphertext: bytesToBase64(new Uint8Array(cipherBuf)),
+      exportedAt: Date.now()
+    }
+  } finally {
+    if (pkcs8Bytes) pkcs8Bytes.fill(0)
+  }
+}
+
+export async function importEncryptedIdentityBackup (bundleInput, passphrase) {
+  if (typeof passphrase !== 'string' || passphrase.length < 8) {
+    throw new Error('Backup passphrase must be at least 8 characters')
+  }
+  const bundle = typeof bundleInput === 'string' ? JSON.parse(bundleInput) : bundleInput
+  if (
+    !bundle ||
+    bundle.format !== BACKUP_FORMAT_ID ||
+    typeof bundle.salt !== 'string' ||
+    typeof bundle.iv !== 'string' ||
+    typeof bundle.ciphertext !== 'string' ||
+    typeof bundle.spki !== 'string' ||
+    typeof bundle.alg !== 'string'
+  ) {
+    throw new Error('Invalid encrypted identity backup format')
+  }
+  const iterations = Number(bundle.iterations)
+  if (!Number.isInteger(iterations) || iterations < 10000 || iterations > 5000000) {
+    throw new Error('Invalid PBKDF2 iteration count in backup')
+  }
+
+  const salt = base64ToBytes(bundle.salt)
+  const iv = base64ToBytes(bundle.iv)
+  const ciphertext = base64ToBytes(bundle.ciphertext)
+  const aesKey = await deriveBackupAesKey(passphrase, salt, iterations)
+  const aad = textEncoder.encode(`${BACKUP_FORMAT_ID}:${bundle.alg}:${bundle.spki}`)
+
+  let plainBuf
+  try {
+    plainBuf = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      aesKey,
+      ciphertext
+    )
+  } catch {
+    throw new Error('Incorrect passphrase or tampered backup file')
+  }
+
+  const parsed = JSON.parse(textDecoder.decode(new Uint8Array(plainBuf)))
+  if (!parsed || parsed.spki !== bundle.spki || parsed.alg !== bundle.alg || typeof parsed.pkcs8 !== 'string') {
+    throw new Error('Decrypted backup payload integrity mismatch')
+  }
+
+  const spkiBytes = base64ToBytes(parsed.spki)
+  const pkcs8Bytes = base64ToBytes(parsed.pkcs8)
+  try {
+    const { publicKey, privateKey, spkiB64 } = await buildAndStoreNonExtractableKeyRecord(
+      parsed.alg,
+      spkiBytes,
+      pkcs8Bytes
+    )
+    const nick = (parsed.nick || bundle.nick || randomDefaultNick()).replace(/^[@~]+/, '') || 'anon'
+    writePublicIdentityMetadata({
+      nick,
+      alg: parsed.alg,
+      spki: spkiB64,
+      createdAt: Date.now()
+    })
+    const identity = await buildIdentityObject({
+      nick,
+      alg: parsed.alg,
+      spkiBytes,
+      spkiB64,
+      publicKey,
+      privateKey
+    })
+    if (parsed.delegation && parsed.delegation.ghUser && parsed.delegation.challenge && parsed.delegation.sshsig) {
+      saveStoredDelegation(parsed.delegation)
+      const validDelegation = loadStoredDelegation(identity)
+      if (!validDelegation) clearStoredDelegation()
+    } else {
+      clearStoredDelegation()
+    }
+    return identity
+  } finally {
+    pkcs8Bytes.fill(0)
   }
 }
 
@@ -363,6 +696,7 @@ export function persistIdentityNick (nick) {
     const raw = localStorage.getItem(IDENTITY_STORAGE_KEY)
     if (!raw) return
     const parsed = JSON.parse(raw)
+    delete parsed.pkcs8
     parsed.nick = nick
     localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(parsed))
   } catch {
@@ -765,6 +1099,7 @@ export class PeerMesh extends EventTarget {
     this.iceEndpoint = this.#resolveInitialIceEndpoint(options)
     this.iceFetchTimeoutMs = options.iceFetchTimeoutMs ?? DEFAULT_ICE_FETCH_TIMEOUT_MS
     this.activeIceServers = resolveIceServers(this.iceServersOverride)
+    this.iceTransportPolicy = this.#resolveInitialIceTransportPolicy(options)
     this._iceRefreshInFlight = null
     this._iceRefreshTimer = null
     this._lastIceRefreshAt = 0
@@ -772,6 +1107,20 @@ export class PeerMesh extends EventTarget {
     this.iceDisconnectedTimeoutMs = options.iceDisconnectedTimeoutMs ?? ICE_DISCONNECTED_RECOVERY_MS
     this.offerTimeoutMs = options.offerTimeoutMs ?? DEFAULT_OFFER_TIMEOUT_MS
     this.relayOpenDebounceMs = options.relayOpenDebounceMs ?? RELAY_OPEN_DEBOUNCE_MS
+    this.maxDirectPeersPerRoom = Number.isInteger(options.maxDirectPeersPerRoom) && options.maxDirectPeersPerRoom >= 2
+      ? options.maxDirectPeersPerRoom
+      : DEFAULT_MAX_DIRECT_PEERS_PER_ROOM
+    this.relayEnvelopes = options.relayEnvelopes !== false
+    this.defaultEnvelopeTtl = Number.isInteger(options.defaultEnvelopeTtl)
+      ? Math.max(0, options.defaultEnvelopeTtl)
+      : DEFAULT_ENVELOPE_TTL
+    this.dcRateLimitPerSec = Number.isFinite(options.dcRateLimitPerSec) && options.dcRateLimitPerSec > 0
+      ? options.dcRateLimitPerSec
+      : DEFAULT_DC_RATE_LIMIT_PER_SEC
+    this.telRateLimitPerSec = Number.isFinite(options.telRateLimitPerSec) && options.telRateLimitPerSec > 0
+      ? options.telRateLimitPerSec
+      : DEFAULT_TEL_RATE_LIMIT_PER_SEC
+    this.requireFileAccept = options.requireFileAccept ?? Boolean(typeof window !== 'undefined' && !options.rtcFactory)
     this.wsState = 'disconnected'
     this.destroyed = false
     this.tabInstanceId = randomHex(6)
@@ -795,6 +1144,14 @@ export class PeerMesh extends EventTarget {
     this.seenSignalMsgIds = new Set()
     /** @type {Map<string, number>} */
     this.lastPresenceTsByPeerId = new Map()
+    /** @type {Map<string, string>} */
+    this.peerPubkeyByPeerId = new Map()
+    /** @type {Map<string, object>} */
+    this.blockedPeers = this.#loadInitialBlockedPeers()
+    /** @type {Map<string, object>} */
+    this.privateRooms = this.#loadInitialPrivateRooms()
+    /** @type {Map<string, Set<string>>} */
+    this.ackedPeersByMsgId = new Map()
     /** @type {Map<string, object>} */
     this.verifiedClaimsByPeerId = new Map()
     /** @type {Map<string, object>} */
@@ -805,6 +1162,12 @@ export class PeerMesh extends EventTarget {
     this.knownEnvelopeIdsByRoom = new Map()
     /** @type {Map<string, object>} */
     this.incomingFiles = new Map()
+    /** @type {Map<string, object>} */
+    this.pendingFileOffers = new Map()
+    /** @type {Map<string, object>} */
+    this.outgoingFileOffers = new Map()
+    /** @type {Set<string>} */
+    this.acceptedFileOfferIds = new Set()
     /** @type {Array<object>} */
     this.wireLog = []
 
@@ -832,9 +1195,15 @@ export class PeerMesh extends EventTarget {
     this.presenceTimer = options.presenceIntervalMs === 0
       ? null
       : setInterval(() => this.#heartbeatPresenceAndPrune(), options.presenceIntervalMs ?? PRESENCE_HEARTBEAT_MS)
+    const shouldRunPeriodicGossip = options.gossipIntervalMs !== 0 &&
+      !(options.gossipIntervalMs === undefined && options.presenceIntervalMs === 0)
+    this.gossipTimer = shouldRunPeriodicGossip
+      ? setInterval(() => this.#runPeriodicGossip(), options.gossipIntervalMs ?? DEFAULT_GOSSIP_INTERVAL_MS)
+      : null
     this.pingTimer?.unref?.()
     this.statsTimer?.unref?.()
     this.presenceTimer?.unref?.()
+    this.gossipTimer?.unref?.()
   }
 
   emit (name, detail) {
@@ -854,6 +1223,372 @@ export class PeerMesh extends EventTarget {
       this.wireLog.shift()
     }
     this.emit('wire-event', entry)
+  }
+
+  #resolveInitialIceTransportPolicy (options = {}) {
+    if (options.iceTransportPolicy === 'relay' || options.iceTransportPolicy === 'all') {
+      return options.iceTransportPolicy
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const saved = localStorage.getItem(ICE_TRANSPORT_POLICY_KEY)
+        if (saved === 'relay' || saved === 'all') return saved
+      }
+    } catch {}
+    return 'all'
+  }
+
+  getIceTransportPolicy () {
+    return this.iceTransportPolicy
+  }
+
+  hasTurnRelayConfigured () {
+    return hasTurnIceServer(this.activeIceServers)
+  }
+
+  setIceTransportPolicy (policy) {
+    const next = policy === 'relay' ? 'relay' : 'all'
+    const changed = this.iceTransportPolicy !== next
+    this.iceTransportPolicy = next
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(ICE_TRANSPORT_POLICY_KEY, next)
+      }
+    } catch {}
+
+    if (changed) {
+      this.logWire('ICE', `ICE transport policy -> ${next === 'relay' ? 'relay (TURN-only IP privacy)' : 'all (direct P2P + TURN)'}`, {
+        iceTransportPolicy: next
+      })
+      for (const peer of this.peers.values()) {
+        peer.needsPcRecreateForIceConfig = true
+        peer.pendingIceRestart = true
+        this.#triggerOrQueueIceRestart(peer, 'ice-policy-changed')
+      }
+      this.emit('ice-policy-changed', {
+        policy: next,
+        relayAvailable: this.hasTurnRelayConfigured()
+      })
+    }
+    return next
+  }
+
+  #loadInitialBlockedPeers () {
+    const map = new Map()
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(BLOCKED_PEERS_STORAGE_KEY)
+        if (raw) {
+          const list = JSON.parse(raw)
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              if (item && typeof item.key === 'string' && item.key) {
+                map.set(item.key, item)
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    return map
+  }
+
+  #persistBlockedPeers () {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(BLOCKED_PEERS_STORAGE_KEY, JSON.stringify([...this.blockedPeers.values()]))
+      }
+    } catch {}
+  }
+
+  getBlockedPeers () {
+    return [...this.blockedPeers.values()]
+  }
+
+  isPeerBlocked ({ peerId = '', pubkey = '', fingerprint = '', ghUser = '' } = {}) {
+    if (this.blockedPeers.size === 0) return false
+    const cleanFp = String(fingerprint || '').toLowerCase()
+    const cleanGh = String(ghUser || '').replace(/^@/, '').toLowerCase()
+    for (const entry of this.blockedPeers.values()) {
+      if (pubkey && entry.pubkey && entry.pubkey === pubkey) return true
+      if (cleanFp && entry.fingerprint && entry.fingerprint.toLowerCase() === cleanFp) return true
+      if (cleanGh && entry.ghUser && entry.ghUser.toLowerCase() === cleanGh) return true
+      if (peerId && entry.peerId && entry.peerId === peerId) return true
+    }
+    return false
+  }
+
+  blockPeer (targetQuery) {
+    const q = String(targetQuery || '').trim()
+    if (!q) return null
+    const matches = this.#findMatchingPeers(q)
+    let entry
+    if (matches.length > 0) {
+      const target = matches[0]
+      const claim = this.verifiedClaimsByPeerId.get(target.peerId)
+      const handle = this.getPeerDisplayHandle(target.peerId, target.nick, target.fingerprint)
+      const key = target.pubkey || `fp:${target.fingerprint.toLowerCase()}`
+      entry = {
+        key,
+        pubkey: target.pubkey || '',
+        fingerprint: target.fingerprint.toLowerCase(),
+        ghUser: claim?.ghUser || '',
+        peerId: target.peerId,
+        handle,
+        blockedAt: Date.now()
+      }
+    } else {
+      const clean = q.toLowerCase()
+      const fpMatch = clean.match(/#([0-9a-f]{4,16})$/i) || (/^[0-9a-f]{4,16}$/i.test(clean) ? [null, clean] : null)
+      const ghMatch = clean.startsWith('@') ? clean.slice(1) : ''
+      const key = fpMatch ? `fp:${fpMatch[1]}` : (ghMatch ? `gh:${ghMatch}` : `id:${clean}`)
+      entry = {
+        key,
+        pubkey: '',
+        fingerprint: fpMatch ? fpMatch[1].toLowerCase() : '',
+        ghUser: ghMatch,
+        peerId: !fpMatch && !ghMatch ? q : '',
+        handle: q,
+        blockedAt: Date.now()
+      }
+    }
+
+    this.blockedPeers.set(entry.key, entry)
+    this.#persistBlockedPeers()
+
+    for (const [peerId, peer] of [...this.peers.entries()]) {
+      const claim = this.verifiedClaimsByPeerId.get(peerId)
+      if (this.isPeerBlocked({
+        peerId,
+        pubkey: peer.pubkey,
+        fingerprint: peer.fingerprint,
+        ghUser: claim?.ghUser || ''
+      })) {
+        this.#destroyPeer(peerId)
+      }
+    }
+    for (const members of this.roomPeers.values()) {
+      for (const [peerId, meta] of [...members.entries()]) {
+        if (this.isPeerBlocked({
+          peerId,
+          pubkey: meta.pubkey,
+          fingerprint: meta.fingerprint,
+          ghUser: meta.claim?.ghUser || ''
+        })) {
+          members.delete(peerId)
+        }
+      }
+    }
+    this.#refreshRoomCounts()
+    this.emit('blocked-peers-changed', { blocked: this.getBlockedPeers() })
+    this.emit('peers-changed', {})
+    return entry
+  }
+
+  unblockPeer (targetQuery) {
+    const q = String(targetQuery || '').trim().toLowerCase()
+    if (!q) return false
+    const qNoPrefix = q.replace(/^[@~]/, '')
+    let removed = false
+    for (const [key, entry] of [...this.blockedPeers.entries()]) {
+      const entryHandle = String(entry.handle || '').toLowerCase()
+      const entryNoPrefix = entryHandle.replace(/^[@~]/, '')
+      if (
+        key.toLowerCase() === q ||
+        entryHandle === q ||
+        entryNoPrefix === qNoPrefix ||
+        (entry.fingerprint && entry.fingerprint.toLowerCase() === qNoPrefix) ||
+        (entry.ghUser && entry.ghUser.toLowerCase() === qNoPrefix)
+      ) {
+        this.blockedPeers.delete(key)
+        removed = true
+      }
+    }
+    if (removed) {
+      this.#persistBlockedPeers()
+      this.#reconcilePeers()
+      this.emit('blocked-peers-changed', { blocked: this.getBlockedPeers() })
+    }
+    return removed
+  }
+
+  #loadInitialPrivateRooms () {
+    const map = new Map()
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(PRIVATE_ROOMS_STORAGE_KEY)
+        if (raw) {
+          const list = JSON.parse(raw)
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              if (item && isPrivateChannelName(item.room) && Array.isArray(item.members)) {
+                map.set(item.room, {
+                  room: item.room,
+                  creatorPubkey: item.creatorPubkey || '',
+                  creatorHandle: item.creatorHandle || '',
+                  seq: Number(item.seq) || 1,
+                  members: new Set(item.members),
+                  allowedFingerprints: new Set(Array.isArray(item.allowedFingerprints) ? item.allowedFingerprints : []),
+                  memberHandles: Array.isArray(item.memberHandles) ? item.memberHandles : [],
+                  aclEnv: item.aclEnv || null
+                })
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    return map
+  }
+
+  #persistPrivateRooms () {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const serialized = [...this.privateRooms.values()].map((info) => ({
+          room: info.room,
+          creatorPubkey: info.creatorPubkey,
+          creatorHandle: info.creatorHandle,
+          seq: info.seq,
+          members: [...info.members],
+          allowedFingerprints: [...info.allowedFingerprints],
+          memberHandles: info.memberHandles,
+          aclEnv: info.aclEnv
+        }))
+        localStorage.setItem(PRIVATE_ROOMS_STORAGE_KEY, JSON.stringify(serialized))
+      }
+    } catch {}
+  }
+
+  isPrivateRoom (room) {
+    return isPrivateChannelName(room) || this.privateRooms.has(room)
+  }
+
+  getPrivateRoomInfo (room) {
+    const info = this.privateRooms.get(room)
+    if (!info) return null
+    return {
+      room: info.room,
+      creatorPubkey: info.creatorPubkey,
+      creatorHandle: info.creatorHandle,
+      seq: info.seq,
+      members: [...info.members],
+      allowedFingerprints: [...info.allowedFingerprints],
+      memberHandles: [...info.memberHandles],
+      isCreator: info.creatorPubkey === this.identity.pubkey
+    }
+  }
+
+  #isPeerAuthorizedForRoom (room, { pubkey = '', fingerprint = '' } = {}) {
+    if (!isPrivateChannelName(room) && !this.privateRooms.has(room)) {
+      return true
+    }
+    const info = this.privateRooms.get(room)
+    if (!info) {
+      return false
+    }
+    if (pubkey && info.members.has(pubkey)) return true
+    if (fingerprint && info.allowedFingerprints.has(String(fingerprint).toLowerCase())) return true
+    return false
+  }
+
+  async #verifyAndApplyChannelAcl (aclEnv) {
+    if (!aclEnv || aclEnv.kind !== 'channel-acl' || !isPrivateChannelName(aclEnv.room)) {
+      return false
+    }
+    if (!isValidEnvelopeTimestamp(aclEnv.ts)) return false
+    const valid = await verifyEnvelope(aclEnv)
+    if (!valid) return false
+    const meta = aclEnv.meta
+    if (!meta || !Array.isArray(meta.members) || meta.members.length === 0) return false
+    const seq = Number(meta.seq)
+    if (!Number.isInteger(seq) || seq < 1) return false
+
+    const existing = this.privateRooms.get(aclEnv.room)
+    if (existing) {
+      if (existing.creatorPubkey && existing.creatorPubkey !== aclEnv.pubkey) {
+        return false
+      }
+      if (seq < existing.seq) {
+        return false
+      }
+      if (seq === existing.seq && existing.aclEnv?.id === aclEnv.id) {
+        return true
+      }
+    }
+
+    const membersSet = new Set(meta.members.filter((m) => typeof m === 'string' && m.length > 0))
+    membersSet.add(aclEnv.pubkey)
+    const fpSet = new Set(
+      Array.isArray(meta.allowedFingerprints)
+        ? meta.allowedFingerprints.map((f) => String(f).toLowerCase())
+        : []
+    )
+    if (aclEnv.fingerprint) fpSet.add(String(aclEnv.fingerprint).toLowerCase())
+
+    const nextInfo = {
+      room: aclEnv.room,
+      creatorPubkey: aclEnv.pubkey,
+      creatorHandle: typeof meta.creatorHandle === 'string' ? meta.creatorHandle : `~${aclEnv.nick}#${aclEnv.fingerprint}`,
+      seq,
+      members: membersSet,
+      allowedFingerprints: fpSet,
+      memberHandles: Array.isArray(meta.memberHandles)
+        ? meta.memberHandles.map((h) => String(h).slice(0, 48))
+        : [],
+      aclEnv
+    }
+    this.privateRooms.set(aclEnv.room, nextInfo)
+    this.#persistPrivateRooms()
+
+    const roomMap = this.roomPeers.get(aclEnv.room)
+    if (roomMap) {
+      for (const [peerId, peerMeta] of [...roomMap.entries()]) {
+        if (peerId === this.localPeerId) continue
+        if (!this.#isPeerAuthorizedForRoom(aclEnv.room, peerMeta)) {
+          roomMap.delete(peerId)
+        }
+      }
+    }
+    this.#reconcilePeers()
+    this.#refreshRoomCounts()
+    this.emit('private-room-updated', { room: aclEnv.room, info: this.getPrivateRoomInfo(aclEnv.room) })
+    return true
+  }
+
+  #bindAndCheckPeerPubkey (peerId, pubkey) {
+    if (!peerId || !pubkey) return false
+    const existing = this.peerPubkeyByPeerId.get(peerId)
+    if (existing && existing !== pubkey) {
+      return false
+    }
+    if (!existing) {
+      this.peerPubkeyByPeerId.set(peerId, pubkey)
+      if (this.peerPubkeyByPeerId.size > MAX_PEER_PUBKEY_BINDINGS) {
+        const oldest = this.peerPubkeyByPeerId.keys().next().value
+        if (oldest) this.peerPubkeyByPeerId.delete(oldest)
+      }
+    }
+    return true
+  }
+
+  #consumeToken (peer, channelType = 'chat') {
+    const now = Date.now()
+    if (channelType === 'telemetry') {
+      const rate = this.telRateLimitPerSec
+      const elapsedSec = Math.max(0, (now - (peer.telLastRefill || now)) / 1000)
+      peer.telTokens = Math.min(rate * 2, (peer.telTokens ?? rate * 2) + elapsedSec * rate)
+      peer.telLastRefill = now
+      if (peer.telTokens < 1) return false
+      peer.telTokens -= 1
+      return true
+    }
+    const rate = this.dcRateLimitPerSec
+    const elapsedSec = Math.max(0, (now - (peer.chatLastRefill || now)) / 1000)
+    peer.chatTokens = Math.min(rate * 2, (peer.chatTokens ?? rate * 2) + elapsedSec * rate)
+    peer.chatLastRefill = now
+    if (peer.chatTokens < 1) return false
+    peer.chatTokens -= 1
+    return true
   }
 
   #resolveInitialIceEndpoint (options = {}) {
@@ -932,7 +1667,10 @@ export class PeerMesh extends EventTarget {
           let applied = false
           if (typeof peer.pc?.setConfiguration === 'function') {
             try {
-              peer.pc.setConfiguration({ iceServers: this.#getCurrentIceServers() })
+              peer.pc.setConfiguration({
+                iceServers: this.#getCurrentIceServers(),
+                iceTransportPolicy: this.iceTransportPolicy
+              })
               applied = true
               peer.needsPcRecreateForIceConfig = false
             } catch {
@@ -999,8 +1737,8 @@ export class PeerMesh extends EventTarget {
   }
 
   #checkAndRecordPresenceTs (peerId, ts) {
-    if (typeof ts !== 'number' || !Number.isFinite(ts)) {
-      return true
+    if (!isValidEnvelopeTimestamp(ts)) {
+      return false
     }
     const prev = this.lastPresenceTsByPeerId.get(peerId)
     if (prev !== undefined && ts < prev) {
@@ -1405,9 +2143,22 @@ export class PeerMesh extends EventTarget {
     const verifiedItems = []
 
     for (const env of cached) {
+      if (!isValidEnvelopeTimestamp(env?.ts)) continue
       const valid = await verifyEnvelope(env)
       if (!valid) continue
+      if (this.isPeerBlocked({
+        peerId: env.from,
+        pubkey: env.pubkey,
+        fingerprint: env.fingerprint,
+        ghUser: env.meta?.claim?.ghUser || ''
+      })) {
+        continue
+      }
       this.#rememberKnownEnvelopeId(room, env.id)
+      if (env.kind === 'channel-acl') {
+        await this.#verifyAndApplyChannelAcl(env)
+        continue
+      }
       let ghUser = null
       if (env.meta?.claim) {
         const claimCheck = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
@@ -1423,6 +2174,9 @@ export class PeerMesh extends EventTarget {
         ghUser,
         ts: env.ts,
         body: env.body,
+        pubkey: env.pubkey || '',
+        meta: env.meta || null,
+        ackCount: this.ackedPeersByMsgId.get(env.id)?.size || 0,
         verified: true,
         isSelf: env.pubkey === this.identity.pubkey
       })
@@ -1436,7 +2190,16 @@ export class PeerMesh extends EventTarget {
   }
 
   joinRoom (rawRoom) {
+    if (isDmRoom(rawRoom)) {
+      return rawRoom.toLowerCase()
+    }
     const room = rawRoom.startsWith('#') ? rawRoom.toLowerCase() : `#${rawRoom.toLowerCase()}`
+    if (isPrivateChannelName(room) && !this.#isPeerAuthorizedForRoom(room, {
+      pubkey: this.identity.pubkey,
+      fingerprint: this.identity.fingerprint
+    })) {
+      throw new Error(`Private channel ${room} is invite-only`)
+    }
     const alreadyJoined = this.joinedRooms.has(room)
     this.joinedRooms.add(room)
     if (!this.roomPeers.has(room)) {
@@ -1589,8 +2352,10 @@ export class PeerMesh extends EventTarget {
       this.verifiedClaimsByPubkey.delete(this.identity.pubkey)
     }
     this.identity = newIdentity
-    this.delegation = null
-    clearStoredDelegation()
+    this.delegation = loadStoredDelegation(newIdentity)
+    if (this.delegation) {
+      this.verifiedClaimsByPubkey.set(newIdentity.pubkey, this.delegation)
+    }
     this.localPeerId = getOrCreateSessionPeerId(newIdentity.fingerprint, true)
     this.signaling.rotateSessionKeys()
 
@@ -1604,7 +2369,7 @@ export class PeerMesh extends EventTarget {
       this.#announcePresence(room).catch(() => {})
     }
     this.#refreshRoomCounts()
-    this.emit('identity-changed', { delegation: null })
+    this.emit('identity-changed', { delegation: this.delegation })
     this.emit('peers-changed', {})
   }
 
@@ -1792,17 +2557,37 @@ export class PeerMesh extends EventTarget {
         if (!peerId || peerId === this.localPeerId || !/^[a-zA-Z0-9_-]{6,64}$/.test(peerId)) {
           return
         }
+        if (payload.room && payload.room !== room) return
+        if (!payload.sig || !payload.pubkey) return
         if (!this.#rememberSignalMsgId(peerId, payload.msgId)) {
           return
         }
 
-        let presenceVerified = false
-        if (payload.sig) {
-          presenceVerified = await verifyPresencePayload(payload)
-          if (!presenceVerified) return
+        const presenceVerified = await verifyPresencePayload(payload)
+        if (!presenceVerified) return
+
+        if (!this.#bindAndCheckPeerPubkey(peerId, payload.pubkey)) {
+          this.logWire('SYS', `Rejected spoofed announce for ${peerId} (pubkey mismatch)`, { peerId })
+          return
         }
 
         if (!this.#checkAndRecordPresenceTs(peerId, payload.ts)) {
+          return
+        }
+
+        if (this.isPeerBlocked({
+          peerId,
+          pubkey: payload.pubkey,
+          fingerprint: payload.fingerprint,
+          ghUser: payload.claim?.ghUser || ''
+        })) {
+          return
+        }
+
+        if (!this.#isPeerAuthorizedForRoom(room, {
+          pubkey: payload.pubkey,
+          fingerprint: payload.fingerprint
+        })) {
           return
         }
 
@@ -1823,7 +2608,7 @@ export class PeerMesh extends EventTarget {
           lastSeen: Date.now()
         }
 
-        if (presenceVerified && meta.pubkey) {
+        if (meta.pubkey) {
           this.#evictStalePeersForPubkey(meta.pubkey, peerId)
         }
 
@@ -1842,7 +2627,7 @@ export class PeerMesh extends EventTarget {
         } else if (!meta.claim) {
           this.verifiedClaimsByPeerId.delete(peerId)
           if (existingConn) existingConn.verifiedClaim = null
-          if (presenceVerified && meta.pubkey) {
+          if (meta.pubkey) {
             this.verifiedClaimsByPubkey.delete(meta.pubkey)
           }
         }
@@ -1861,12 +2646,16 @@ export class PeerMesh extends EventTarget {
       case 'leave': {
         const peerId = typeof payload.peerId === 'string' ? payload.peerId.trim() : ''
         if (!peerId || peerId === this.localPeerId) return
+        if (payload.room && payload.room !== room) return
+        if (!payload.sig || !payload.pubkey) return
         if (!this.#rememberSignalMsgId(peerId, payload.msgId)) {
           return
         }
-        if (payload.sig) {
-          const validLeave = await verifyPresencePayload(payload)
-          if (!validLeave) return
+        const validLeave = await verifyPresencePayload(payload)
+        if (!validLeave) return
+        if (!this.#bindAndCheckPeerPubkey(peerId, payload.pubkey)) {
+          this.logWire('SYS', `Rejected spoofed leave for ${peerId} (pubkey mismatch)`, { peerId })
+          return
         }
         if (!this.#checkAndRecordPresenceTs(peerId, payload.ts)) {
           return
@@ -1883,11 +2672,33 @@ export class PeerMesh extends EventTarget {
         break
       }
 
+      case 'channel-invite': {
+        if (payload.to && payload.to !== this.localPeerId) return
+        if (payload.inviteEnv && typeof payload.inviteEnv === 'object') {
+          await this.#handleIncomingChannelInviteEnvelope(payload.inviteEnv)
+        }
+        break
+      }
+
       case 'offer':
       case 'answer':
       case 'ice': {
         if (!payload.from || payload.from === this.localPeerId) return
         if (payload.to && payload.to !== this.localPeerId) return
+        if (this.isPeerBlocked({
+          peerId: payload.from,
+          pubkey: payload.pubkey || '',
+          fingerprint: payload.fingerprint || '',
+          ghUser: payload.claim?.ghUser || ''
+        })) {
+          return
+        }
+        if (!this.#isPeerAuthorizedForRoom(room, {
+          pubkey: payload.pubkey || this.peerPubkeyByPeerId.get(payload.from) || '',
+          fingerprint: payload.fingerprint || ''
+        })) {
+          return
+        }
         if (!this.#rememberSignalMsgId(payload.from, payload.msgId)) {
           return
         }
@@ -1904,13 +2715,62 @@ export class PeerMesh extends EventTarget {
     }
   }
 
+  #selectRoomOverlayPeers (room, members) {
+    const eligible = []
+    for (const [peerId, meta] of members.entries()) {
+      if (peerId === this.localPeerId) continue
+      if (this.isPeerBlocked({
+        peerId,
+        pubkey: meta.pubkey,
+        fingerprint: meta.fingerprint,
+        ghUser: meta.claim?.ghUser || ''
+      })) {
+        continue
+      }
+      if (!this.#isPeerAuthorizedForRoom(room, meta)) {
+        continue
+      }
+      eligible.push([peerId, meta])
+    }
+
+    if (eligible.length <= this.maxDirectPeersPerRoom) {
+      return eligible
+    }
+
+    const ringIds = [this.localPeerId, ...eligible.map(([id]) => id)].sort()
+    const selfIdx = ringIds.indexOf(this.localPeerId)
+    const ringLen = ringIds.length
+    const selectedSet = new Set()
+    const half = Math.max(1, Math.floor((this.maxDirectPeersPerRoom - 1) / 2))
+
+    for (let step = 1; step <= half; step++) {
+      selectedSet.add(ringIds[(selfIdx + step) % ringLen])
+      selectedSet.add(ringIds[(selfIdx - step + ringLen) % ringLen])
+    }
+    if (selectedSet.size < this.maxDirectPeersPerRoom) {
+      const chordIdx = (selfIdx + Math.floor(ringLen / 2)) % ringLen
+      if (ringIds[chordIdx] !== this.localPeerId) {
+        selectedSet.add(ringIds[chordIdx])
+      }
+    }
+    let offset = half + 1
+    while (selectedSet.size < this.maxDirectPeersPerRoom && offset < ringLen) {
+      const candidate = ringIds[(selfIdx + offset) % ringLen]
+      if (candidate !== this.localPeerId) selectedSet.add(candidate)
+      offset += 1
+    }
+
+    return eligible.filter(([id]) => selectedSet.has(id))
+  }
+
   #reconcilePeers () {
     const needed = new Map()
     for (const room of this.joinedRooms) {
       const members = this.roomPeers.get(room)
       if (!members) continue
-      for (const [peerId, meta] of members.entries()) {
-        if (peerId !== this.localPeerId && !needed.has(peerId)) {
+      const selected = this.#selectRoomOverlayPeers(room, members)
+      for (const [peerId, meta] of selected) {
+        if (!needed.has(peerId)) {
           needed.set(peerId, meta)
         }
       }
@@ -1932,7 +2792,8 @@ export class PeerMesh extends EventTarget {
   #createPeerConnection (remotePeerId, meta = {}, options = {}) {
     const polite = this.localPeerId < remotePeerId
     const pc = this.rtcFactory({
-      iceServers: this.#getCurrentIceServers()
+      iceServers: this.#getCurrentIceServers(),
+      iceTransportPolicy: this.iceTransportPolicy
     }, {
       localPeerId: this.localPeerId,
       remotePeerId,
@@ -1964,6 +2825,10 @@ export class PeerMesh extends EventTarget {
       establishedRemoteDtlsFp: null,
       rttMs: null,
       pingSeq: 0,
+      chatTokens: this.dcRateLimitPerSec * 2,
+      chatLastRefill: Date.now(),
+      telTokens: this.telRateLimitPerSec * 2,
+      telLastRefill: Date.now(),
       selectedCandidateType: null,
       localFingerprints: [],
       remoteFingerprints: [],
@@ -2316,7 +3181,8 @@ export class PeerMesh extends EventTarget {
         }
       }
 
-      const knownPubkey = peer?.pubkey || roomMap.get(remotePeerId)?.pubkey || null
+      const boundPubkey = this.peerPubkeyByPeerId.get(remotePeerId) || null
+      const knownPubkey = boundPubkey || peer?.pubkey || roomMap.get(remotePeerId)?.pubkey || null
       const dtlsCheck = await verifyDtlsProof(msg.dtlsProof, {
         expectedFrom: remotePeerId,
         expectedTo: this.localPeerId,
@@ -2327,7 +3193,8 @@ export class PeerMesh extends EventTarget {
 
       if (this.destroyed) return
 
-      if (!dtlsCheck.valid) {
+      if (!dtlsCheck.valid || !this.#bindAndCheckPeerPubkey(remotePeerId, dtlsCheck.pubkey)) {
+        const errText = dtlsCheck.valid ? 'PeerId public key ownership mismatch' : dtlsCheck.error
         const handle = this.getPeerDisplayHandle(
           remotePeerId,
           peer?.nick || msg.nick || 'anon',
@@ -2335,9 +3202,9 @@ export class PeerMesh extends EventTarget {
         )
         if (peer) {
           peer.dtlsStatus = 'mismatch'
-          peer.dtlsError = dtlsCheck.error
+          peer.dtlsError = errText
         }
-        this.logWire('SYS', `DTLS-BIND MITM ALERT (${handle}): ${dtlsCheck.error}`, {
+        this.logWire('SYS', `DTLS-BIND MITM ALERT (${handle}): ${errText}`, {
           peerId: remotePeerId,
           dtlsStatus: 'mismatch'
         })
@@ -2345,12 +3212,29 @@ export class PeerMesh extends EventTarget {
           room: msg.room,
           peerId: remotePeerId,
           handle,
-          error: dtlsCheck.error
+          error: errText
         })
         this.#destroyPeer(remotePeerId)
         for (const members of this.roomPeers.values()) {
           members.delete(remotePeerId)
         }
+        this.#refreshRoomCounts()
+        return
+      }
+
+      if (
+        this.isPeerBlocked({
+          peerId: remotePeerId,
+          pubkey: dtlsCheck.pubkey,
+          fingerprint: msg.fingerprint || peer?.fingerprint || ''
+        }) ||
+        !this.#isPeerAuthorizedForRoom(msg.room, {
+          pubkey: dtlsCheck.pubkey,
+          fingerprint: msg.fingerprint || peer?.fingerprint || ''
+        })
+      ) {
+        this.#destroyPeer(remotePeerId)
+        roomMap.delete(remotePeerId)
         this.#refreshRoomCounts()
         return
       }
@@ -2518,9 +3402,78 @@ export class PeerMesh extends EventTarget {
     }
   }
 
+  #runPeriodicGossip () {
+    if (this.destroyed) return
+    for (const peer of this.peers.values()) {
+      if (peer.dtlsStatus !== 'verified' || peer.chatChannel?.readyState !== 'open') continue
+      for (const sharedRoom of this.#getSharedRooms(peer.peerId)) {
+        this.#initiateGossipForRoom(peer, sharedRoom).catch(() => {})
+      }
+    }
+  }
+
+  #recordMessageAck (room, msgId, peerId) {
+    if (!msgId || !peerId || peerId === this.localPeerId) return 0
+    let set = this.ackedPeersByMsgId.get(msgId)
+    if (!set) {
+      set = new Set()
+      this.ackedPeersByMsgId.set(msgId, set)
+      if (this.ackedPeersByMsgId.size > MAX_ACK_TRACKED_MESSAGES) {
+        const oldest = this.ackedPeersByMsgId.keys().next().value
+        if (oldest) this.ackedPeersByMsgId.delete(oldest)
+      }
+    }
+    const prevSize = set.size
+    set.add(peerId)
+    if (set.size !== prevSize) {
+      this.emit('message-ack', {
+        room,
+        id: msgId,
+        peerId,
+        ackCount: set.size
+      })
+    }
+    return set.size
+  }
+
+  #sendDeliveryAck (peer, room, msgId) {
+    if (!peer || !msgId || !room) return
+    this.#sendRawChatJson(peer, {
+      type: 'sync:ack',
+      ch: room,
+      id: msgId
+    })
+  }
+
+  #forwardRoomEnvelope (room, env, excludePeerId = '') {
+    if (!this.relayEnvelopes || !room || !env) return
+    const currentTtl = typeof env.ttl === 'number' && Number.isInteger(env.ttl) ? env.ttl : 0
+    if (currentTtl <= 0) return
+    const nextTtl = Math.min(currentTtl, DEFAULT_ENVELOPE_TTL + 2) - 1
+    const relayedEnv = {
+      ...env,
+      ttl: nextTtl,
+      relayedBy: this.localPeerId
+    }
+    const roomMembers = this.roomPeers.get(room)
+    if (!roomMembers) return
+    for (const peerId of roomMembers.keys()) {
+      if (peerId === this.localPeerId || peerId === excludePeerId || peerId === env.from) continue
+      const targetPeer = this.peers.get(peerId)
+      if (!targetPeer || targetPeer.dtlsStatus !== 'verified') continue
+      if (!this.#isPeerAuthorizedForRoom(room, targetPeer)) continue
+      this.#sendChatEnvelope(targetPeer, relayedEnv)
+    }
+  }
+
   async #initiateGossipForRoom (peer, room) {
     if (!peer.chatChannel || peer.chatChannel.readyState !== 'open') return
     if (peer.dtlsStatus !== 'verified') return
+    if (!this.#isPeerAuthorizedForRoom(room, peer)) return
+    const privInfo = this.privateRooms.get(room)
+    if (privInfo?.aclEnv) {
+      this.#sendChatEnvelope(peer, privInfo.aclEnv)
+    }
     const cached = await loadRoomEnvelopes(room)
     const ids = cached.slice(-MAX_GOSSIP_IDS).map((env) => env.id)
     this.#sendRawChatJson(peer, {
@@ -2532,8 +3485,20 @@ export class PeerMesh extends EventTarget {
 
   async #handleGossipPacket (peer, packet) {
     if (peer.dtlsStatus !== 'verified') return
+    if (this.isPeerBlocked({ peerId: peer.peerId, pubkey: peer.pubkey, fingerprint: peer.fingerprint })) return
+
     const room = packet.ch
-    if (typeof room !== 'string' || !this.joinedRooms.has(room)) return
+    if (typeof room !== 'string') return
+
+    if (packet.type === 'sync:ack' && typeof packet.id === 'string') {
+      if (isDmRoom(room) || this.joinedRooms.has(room)) {
+        this.#recordMessageAck(room, packet.id, peer.peerId)
+      }
+      return
+    }
+
+    if (!this.joinedRooms.has(room)) return
+    if (!this.#isPeerAuthorizedForRoom(room, peer)) return
 
     if (packet.type === 'sync:have' && Array.isArray(packet.ids)) {
       const boundedIds = packet.ids.slice(0, MAX_GOSSIP_IDS)
@@ -2578,13 +3543,40 @@ export class PeerMesh extends EventTarget {
 
       for (const env of boundedEnvelopes) {
         if (!env || typeof env !== 'object' || typeof env.id !== 'string') continue
-        if (env.kind !== 'msg' && env.kind !== 'me') continue
+        if (
+          env.kind !== 'msg' &&
+          env.kind !== 'me' &&
+          env.kind !== 'react' &&
+          env.kind !== 'channel-acl'
+        ) {
+          continue
+        }
         if (env.room !== room) continue
+        if (!isValidEnvelopeTimestamp(env.ts)) continue
         if (typeof env.body === 'string' && env.body.length > MAX_ENVELOPE_BODY_CHARS) continue
+        if (this.isPeerBlocked({
+          peerId: env.from,
+          pubkey: env.pubkey,
+          fingerprint: env.fingerprint,
+          ghUser: env.meta?.claim?.ghUser || ''
+        })) {
+          continue
+        }
+        if (!this.#isPeerAuthorizedForRoom(room, { pubkey: env.pubkey, fingerprint: env.fingerprint }) && env.kind !== 'channel-acl') {
+          continue
+        }
         if (this.knownEnvelopeIdsByRoom.get(room)?.has(env.id)) continue
 
         const validSig = await verifyEnvelope(env)
         if (!validSig) continue
+
+        if (env.kind === 'channel-acl') {
+          const applied = await this.#verifyAndApplyChannelAcl(env)
+          if (applied && this.#rememberKnownEnvelopeId(room, env.id)) {
+            await saveRoomEnvelope(room, env)
+          }
+          continue
+        }
 
         if (!this.#rememberKnownEnvelopeId(room, env.id)) continue
         await saveRoomEnvelope(room, env)
@@ -2595,7 +3587,32 @@ export class PeerMesh extends EventTarget {
           if (verifiedClaim) ghUser = verifiedClaim.ghUser
         }
 
+        if (env.kind === 'react') {
+          const targetId = env.meta?.targetId
+          const emoji = typeof env.body === 'string' ? env.body.trim() : ''
+          if (typeof targetId === 'string' && targetId && ALLOWED_REACTION_EMOJIS.includes(emoji)) {
+            this.emit('chat-reaction', {
+              id: env.id,
+              room,
+              targetId,
+              emoji,
+              from: env.from,
+              nick: env.nick,
+              fingerprint: env.fingerprint,
+              ghUser,
+              pubkey: env.pubkey,
+              ts: env.ts,
+              isSelf: env.pubkey === this.identity.pubkey,
+              verified: true
+            })
+          }
+          continue
+        }
+
         accepted += 1
+        if (env.pubkey !== this.identity.pubkey) {
+          this.#sendDeliveryAck(peer, room, env.id)
+        }
         this.emit('gossip-message', {
           id: env.id,
           kind: env.kind,
@@ -2606,6 +3623,7 @@ export class PeerMesh extends EventTarget {
           ghUser,
           ts: env.ts,
           body: typeof env.body === 'string' ? env.body : '',
+          meta: env.meta || null,
           verified: true,
           isSelf: env.pubkey === this.identity.pubkey,
           backfilled: true
@@ -2657,8 +3675,12 @@ export class PeerMesh extends EventTarget {
 
     dc.addEventListener('message', async (event) => {
       if (this.destroyed || peer.dtlsStatus !== 'verified') return
+      if (this.isPeerBlocked({ peerId: peer.peerId, pubkey: peer.pubkey, fingerprint: peer.fingerprint })) return
 
       if (typeof event.data === 'string') {
+        if (!this.#consumeToken(peer, 'chat')) {
+          return
+        }
         const byteLen = textEncoder.encode(event.data).byteLength
         peer.chatRxBytes += byteLen
         this.totals.chatRxBytes += byteLen
@@ -2714,6 +3736,8 @@ export class PeerMesh extends EventTarget {
     dc.addEventListener('message', (event) => {
       if (this.destroyed || peer.dtlsStatus !== 'verified') return
       if (typeof event.data !== 'string') return
+      if (this.isPeerBlocked({ peerId: peer.peerId, pubkey: peer.pubkey, fingerprint: peer.fingerprint })) return
+      if (!this.#consumeToken(peer, 'telemetry')) return
       const byteLen = textEncoder.encode(event.data).byteLength
       peer.telemetryRxBytes += byteLen
       this.totals.telemetryRxBytes += byteLen
@@ -2732,6 +3756,7 @@ export class PeerMesh extends EventTarget {
         peer.rttMs = Math.max(0, Math.round(performance.now() - msg.ts))
         this.emit('peers-changed', { peerId: peer.peerId })
       } else if (msg.t === 'typing' && typeof msg.room === 'string') {
+        if (!isDmRoom(msg.room) && !this.#isPeerAuthorizedForRoom(msg.room, peer)) return
         const verifiedClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
         this.emit('peer-typing', {
           peerId: peer.peerId,
@@ -2747,6 +3772,8 @@ export class PeerMesh extends EventTarget {
 
   #abortIncomingTransfer (transferId, reason = '') {
     const transfer = this.incomingFiles.get(transferId)
+    this.pendingFileOffers.delete(transferId)
+    this.acceptedFileOfferIds.delete(transferId)
     if (!transfer) return
     if (transfer.inactivityTimer) {
       clearTimeout(transfer.inactivityTimer)
@@ -2779,6 +3806,16 @@ export class PeerMesh extends EventTarget {
         this.#abortIncomingTransfer(transferId, 'inactivity timeout')
       }
     }
+    for (const [transferId, offer] of [...this.pendingFileOffers.entries()]) {
+      if (nowMs - offer.createdAt > this.fileInactivityTimeoutMs * 5) {
+        this.pendingFileOffers.delete(transferId)
+      }
+    }
+    for (const [transferId, outOffer] of [...this.outgoingFileOffers.entries()]) {
+      if (nowMs - outOffer.createdAt > this.fileInactivityTimeoutMs * 5) {
+        this.outgoingFileOffers.delete(transferId)
+      }
+    }
   }
 
   #cleanupIncomingTransfersForPeer (peerId) {
@@ -2787,12 +3824,134 @@ export class PeerMesh extends EventTarget {
         this.#abortIncomingTransfer(transferId)
       }
     }
+    for (const [transferId, offer] of [...this.pendingFileOffers.entries()]) {
+      if (offer.from === peerId) {
+        this.pendingFileOffers.delete(transferId)
+      }
+    }
+  }
+
+  #validateIncomingFileMeta (meta) {
+    if (!meta || typeof meta.transferId !== 'string') return null
+    const transferId = meta.transferId.trim().toLowerCase()
+    if (!/^[0-9a-f]{32}$/.test(transferId)) return null
+    if (typeof meta.size !== 'number' || !Number.isInteger(meta.size) || meta.size <= 0 || meta.size > MAX_FILE_BYTES) {
+      return null
+    }
+    const expectedChunks = Math.ceil(meta.size / CHUNK_SIZE)
+    if (meta.totalChunks !== expectedChunks) return null
+    const safeName = String(meta.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128) || 'file.bin'
+    const safeMime = sanitizeFileMime(meta.mime)
+    return {
+      transferId,
+      safeName,
+      safeMime,
+      size: meta.size,
+      totalChunks: meta.totalChunks,
+      sha256: typeof meta.sha256 === 'string' ? meta.sha256 : null
+    }
+  }
+
+  #allocateIncomingFileSlot (info, room, peer, env, verifiedClaim) {
+    this.#pruneExpiredIncomingTransfers()
+    let activeForPeer = 0
+    for (const existing of this.incomingFiles.values()) {
+      if (existing.from === peer.peerId) {
+        activeForPeer += 1
+      }
+    }
+    if (activeForPeer >= MAX_ACTIVE_TRANSFERS_PER_PEER || this.incomingFiles.size >= MAX_ACTIVE_TRANSFERS_GLOBAL) {
+      this.logWire('SCTP', `Rejected file ${info.safeName} (transfer cap reached)`, {
+        peerId: peer.peerId,
+        transferId: info.transferId
+      })
+      return null
+    }
+
+    const transfer = {
+      transferId: info.transferId,
+      room,
+      from: peer.peerId,
+      nick: env.nick || peer.nick,
+      fingerprint: env.fingerprint || peer.fingerprint,
+      ghUser: verifiedClaim?.ghUser || null,
+      name: info.safeName,
+      size: info.size,
+      mime: info.safeMime,
+      sha256: info.sha256,
+      totalChunks: info.totalChunks,
+      receivedChunks: 0,
+      receivedBytes: 0,
+      chunks: new Array(info.totalChunks),
+      verified: true,
+      ts: env.ts || Date.now(),
+      lastActivityAt: Date.now(),
+      inactivityTimer: null
+    }
+    this.#refreshTransferInactivityTimer(transfer)
+    this.incomingFiles.set(info.transferId, transfer)
+    return transfer
+  }
+
+  async #handleIncomingChannelInviteEnvelope (env) {
+    if (!env || env.kind !== 'channel-invite') return false
+    if (!isValidEnvelopeTimestamp(env.ts)) return false
+    const valid = await verifyEnvelope(env)
+    if (!valid) return false
+    if (this.isPeerBlocked({
+      peerId: env.from,
+      pubkey: env.pubkey,
+      fingerprint: env.fingerprint,
+      ghUser: env.meta?.claim?.ghUser || ''
+    })) {
+      return false
+    }
+    const aclEnv = env.meta?.aclEnv
+    if (!aclEnv) return false
+    const applied = await this.#verifyAndApplyChannelAcl(aclEnv)
+    if (!applied) return false
+
+    const room = aclEnv.room
+    if (!this.#isPeerAuthorizedForRoom(room, {
+      pubkey: this.identity.pubkey,
+      fingerprint: this.identity.fingerprint
+    })) {
+      return false
+    }
+
+    if (this.#rememberKnownEnvelopeId(room, aclEnv.id)) {
+      await saveRoomEnvelope(room, aclEnv)
+    }
+
+    const wasJoined = this.joinedRooms.has(room)
+    this.joinRoom(room)
+    if (!wasJoined) {
+      const info = this.getPrivateRoomInfo(room)
+      this.emit('private-channel-invited', {
+        room,
+        inviterHandle: typeof env.meta?.inviterHandle === 'string'
+          ? env.meta.inviterHandle
+          : `~${env.nick}#${env.fingerprint}`,
+        memberHandles: info?.memberHandles || []
+      })
+    }
+    return true
   }
 
   async #handleChatEnvelope (peer, env) {
     if (peer.dtlsStatus !== 'verified') return
     if (!env || typeof env !== 'object' || typeof env.kind !== 'string') return
     if (typeof env.body === 'string' && env.body.length > MAX_ENVELOPE_BODY_CHARS) return
+    if (!isValidEnvelopeTimestamp(env.ts)) return
+
+    if (this.isPeerBlocked({
+      peerId: env.from || peer.peerId,
+      pubkey: env.pubkey || peer.pubkey,
+      fingerprint: env.fingerprint || peer.fingerprint,
+      ghUser: env.meta?.claim?.ghUser || ''
+    })) {
+      return
+    }
 
     const verified = await verifyEnvelope(env)
     if (!verified) return
@@ -2804,8 +3963,12 @@ export class PeerMesh extends EventTarget {
       case 'me': {
         const room = env.room
         if (!room || !this.joinedRooms.has(room)) return
+        if (!this.#isPeerAuthorizedForRoom(room, { pubkey: env.pubkey, fingerprint: env.fingerprint })) return
         if (!this.#rememberKnownEnvelopeId(room, env.id)) return
         await saveRoomEnvelope(room, env)
+
+        this.#sendDeliveryAck(peer, room, env.id)
+        this.#forwardRoomEnvelope(room, env, peer.peerId)
 
         const isDirectAuthor = !env.pubkey || !peer.pubkey || env.pubkey === peer.pubkey
         let ghUser = isDirectAuthor ? (verifiedClaim?.ghUser || null) : null
@@ -2832,6 +3995,12 @@ export class PeerMesh extends EventTarget {
       }
 
       case 'dm': {
+        const peerFp = env.fingerprint || peer.fingerprint
+        const dmRoom = buildDmRoomId(this.identity.fingerprint, peerFp)
+        if (!this.#rememberKnownEnvelopeId(dmRoom, env.id)) return
+        await saveRoomEnvelope(dmRoom, env)
+        this.#sendDeliveryAck(peer, dmRoom, env.id)
+
         let ghUser = verifiedClaim?.ghUser || null
         if (!ghUser && env.meta?.claim) {
           const verifiedEnvClaim = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
@@ -2840,14 +4009,67 @@ export class PeerMesh extends EventTarget {
         this.emit('direct-message', {
           id: env.id,
           room: env.room,
+          dmRoom,
           from: peer.peerId,
           nick: env.nick || peer.nick,
-          fingerprint: env.fingerprint || peer.fingerprint,
+          fingerprint: peerFp,
           ghUser,
           ts: env.ts || Date.now(),
           body: typeof env.body === 'string' ? env.body : '',
+          meta: env.meta || null,
           verified: true
         })
+        break
+      }
+
+      case 'react': {
+        const room = env.room
+        if (!room || (!isDmRoom(room) && !this.joinedRooms.has(room))) return
+        if (!isDmRoom(room) && !this.#isPeerAuthorizedForRoom(room, { pubkey: env.pubkey, fingerprint: env.fingerprint })) return
+        const targetId = env.meta?.targetId
+        const emoji = typeof env.body === 'string' ? env.body.trim() : ''
+        if (typeof targetId !== 'string' || !targetId || !ALLOWED_REACTION_EMOJIS.includes(emoji)) return
+        if (!this.#rememberKnownEnvelopeId(room, env.id)) return
+        await saveRoomEnvelope(room, env)
+        if (!isDmRoom(room)) {
+          this.#forwardRoomEnvelope(room, env, peer.peerId)
+        }
+
+        const isDirectAuthor = !env.pubkey || !peer.pubkey || env.pubkey === peer.pubkey
+        let ghUser = isDirectAuthor ? (verifiedClaim?.ghUser || null) : null
+        if (!ghUser && env.meta?.claim) {
+          const verifiedEnvClaim = await this.#verifyPubkeyClaim(env.pubkey, env.meta.claim)
+          if (verifiedEnvClaim) ghUser = verifiedEnvClaim.ghUser
+        }
+
+        this.emit('chat-reaction', {
+          id: env.id,
+          room,
+          targetId,
+          emoji,
+          from: env.from || peer.peerId,
+          nick: env.nick || peer.nick,
+          fingerprint: env.fingerprint || peer.fingerprint,
+          ghUser,
+          pubkey: env.pubkey,
+          ts: env.ts || Date.now(),
+          isSelf: env.pubkey === this.identity.pubkey,
+          verified: true
+        })
+        break
+      }
+
+      case 'channel-acl': {
+        const applied = await this.#verifyAndApplyChannelAcl(env)
+        if (applied && this.joinedRooms.has(env.room) && this.#rememberKnownEnvelopeId(env.room, env.id)) {
+          await saveRoomEnvelope(env.room, env)
+          this.#forwardRoomEnvelope(env.room, env, peer.peerId)
+        }
+        break
+      }
+
+      case 'channel-invite': {
+        await this.#handleIncomingChannelInviteEnvelope(env)
         break
       }
 
@@ -2892,6 +4114,7 @@ export class PeerMesh extends EventTarget {
       }
 
       case 'whois-req': {
+        const publicRooms = [...this.joinedRooms].filter((r) => !this.isPrivateRoom(r))
         const resEnv = await signEnvelope(this.identity, {
           id: randomHex(8),
           kind: 'whois-res',
@@ -2905,7 +4128,7 @@ export class PeerMesh extends EventTarget {
             fullFingerprint: this.identity.fullFingerprint,
             alg: this.identity.alg,
             nostrPubkey: this.signaling.pubkey,
-            rooms: [...this.joinedRooms],
+            rooms: publicRooms,
             ghUser: this.delegation?.ghUser || null,
             sshKeyFingerprint: this.delegation?.sshKeyFingerprint || null,
             delegationExp: this.delegation?.exp || null
@@ -2939,74 +4162,129 @@ export class PeerMesh extends EventTarget {
         break
       }
 
-      case 'file-meta': {
-        const meta = env.meta
-        if (!meta || typeof meta.transferId !== 'string') return
-        const transferId = meta.transferId.trim().toLowerCase()
-        if (!/^[0-9a-f]{32}$/.test(transferId)) return
-        if (this.incomingFiles.has(transferId)) return
-        if (typeof meta.size !== 'number' || !Number.isInteger(meta.size) || meta.size <= 0 || meta.size > MAX_FILE_BYTES) {
-          return
-        }
-        const expectedChunks = Math.ceil(meta.size / CHUNK_SIZE)
-        if (meta.totalChunks !== expectedChunks) return
+      case 'file-offer': {
+        const room = env.room
+        if (!room || (!isDmRoom(room) && !this.joinedRooms.has(room))) return
+        if (!isDmRoom(room) && !this.#isPeerAuthorizedForRoom(room, peer)) return
+        const info = this.#validateIncomingFileMeta(env.meta)
+        if (!info) return
+        if (this.incomingFiles.has(info.transferId) || this.pendingFileOffers.has(info.transferId)) return
 
-        this.#pruneExpiredIncomingTransfers()
-
-        let activeForPeer = 0
-        for (const existing of this.incomingFiles.values()) {
-          if (existing.from === peer.peerId) {
-            activeForPeer += 1
-          }
-        }
-        if (activeForPeer >= MAX_ACTIVE_TRANSFERS_PER_PEER || this.incomingFiles.size >= MAX_ACTIVE_TRANSFERS_GLOBAL) {
-          this.logWire('SCTP', `Rejected file-meta ${String(meta.name || 'file.bin').slice(0, 64)} (transfer cap reached)`, {
-            peerId: peer.peerId,
-            transferId
-          })
-          return
-        }
-
-        const safeName = String(meta.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128) || 'file.bin'
-        const safeMime = sanitizeFileMime(meta.mime)
-
-        const transfer = {
-          transferId,
-          room: env.room,
+        const offerRecord = {
+          ...info,
+          room,
           from: peer.peerId,
           nick: env.nick || peer.nick,
           fingerprint: env.fingerprint || peer.fingerprint,
           ghUser: verifiedClaim?.ghUser || null,
-          name: safeName,
-          size: meta.size,
-          mime: safeMime,
-          sha256: typeof meta.sha256 === 'string' ? meta.sha256 : null,
-          totalChunks: meta.totalChunks,
-          receivedChunks: 0,
-          receivedBytes: 0,
-          chunks: new Array(meta.totalChunks),
+          env,
+          createdAt: Date.now()
+        }
+        this.pendingFileOffers.set(info.transferId, offerRecord)
+        this.logWire('SCTP', `RX file-offer ${info.safeName} (${info.size} B) awaiting user consent`, {
+          peerId: peer.peerId,
+          transferId: info.transferId
+        })
+        this.emit('file-offer', {
+          transferId: info.transferId,
+          room,
+          direction: 'rx',
+          from: peer.peerId,
+          nick: offerRecord.nick,
+          fingerprint: offerRecord.fingerprint,
+          ghUser: offerRecord.ghUser,
+          name: info.safeName,
+          size: info.size,
+          mime: info.safeMime,
+          sha256: info.sha256,
           verified: true,
-          ts: env.ts || Date.now(),
-          lastActivityAt: Date.now(),
-          inactivityTimer: null
+          ts: env.ts || Date.now()
+        })
+        break
+      }
+
+      case 'file-accept': {
+        const transferId = typeof env.meta?.transferId === 'string' ? env.meta.transferId.trim().toLowerCase() : ''
+        const outOffer = this.outgoingFileOffers.get(transferId)
+        if (!outOffer) return
+        if (!outOffer.allowedPeerIds.has(peer.peerId) || outOffer.streamedPeerIds.has(peer.peerId)) return
+        outOffer.streamedPeerIds.add(peer.peerId)
+        this.#streamOutgoingOfferToPeer(outOffer, peer).catch(() => {})
+        break
+      }
+
+      case 'file-decline': {
+        const transferId = typeof env.meta?.transferId === 'string' ? env.meta.transferId.trim().toLowerCase() : ''
+        const outOffer = this.outgoingFileOffers.get(transferId)
+        if (!outOffer || !outOffer.allowedPeerIds.has(peer.peerId)) return
+        outOffer.declinedPeerIds.add(peer.peerId)
+        this.emit('file-declined', {
+          transferId,
+          room: outOffer.room,
+          direction: 'tx',
+          peerId: peer.peerId,
+          peerHandle: this.getPeerDisplayHandle(peer.peerId, peer.nick, peer.fingerprint),
+          name: outOffer.safeName
+        })
+        break
+      }
+
+      case 'file-meta': {
+        const room = env.room
+        if (!room || (!isDmRoom(room) && !this.joinedRooms.has(room))) return
+        if (!isDmRoom(room) && !this.#isPeerAuthorizedForRoom(room, peer)) return
+        const info = this.#validateIncomingFileMeta(env.meta)
+        if (!info) return
+        if (this.incomingFiles.has(info.transferId)) return
+
+        if (this.requireFileAccept && !this.acceptedFileOfferIds.has(info.transferId)) {
+          if (!this.pendingFileOffers.has(info.transferId)) {
+            const offerRecord = {
+              ...info,
+              room,
+              from: peer.peerId,
+              nick: env.nick || peer.nick,
+              fingerprint: env.fingerprint || peer.fingerprint,
+              ghUser: verifiedClaim?.ghUser || null,
+              env,
+              createdAt: Date.now()
+            }
+            this.pendingFileOffers.set(info.transferId, offerRecord)
+            this.emit('file-offer', {
+              transferId: info.transferId,
+              room,
+              direction: 'rx',
+              from: peer.peerId,
+              nick: offerRecord.nick,
+              fingerprint: offerRecord.fingerprint,
+              ghUser: offerRecord.ghUser,
+              name: info.safeName,
+              size: info.size,
+              mime: info.safeMime,
+              sha256: info.sha256,
+              verified: true,
+              ts: env.ts || Date.now()
+            })
+          }
+          return
         }
 
-        this.#refreshTransferInactivityTimer(transfer)
-        this.incomingFiles.set(transferId, transfer)
+        const transfer = this.#allocateIncomingFileSlot(info, room, peer, env, verifiedClaim)
+        if (!transfer) return
 
-        this.logWire('SCTP', `RX file-meta ${safeName} (${meta.size} B, ${meta.totalChunks} chunks)`, {
+        this.logWire('SCTP', `RX file-meta ${info.safeName} (${info.size} B, ${info.totalChunks} chunks)`, {
           peerId: peer.peerId
         })
 
         this.emit('file-progress', {
-          transferId,
-          room: env.room,
+          transferId: info.transferId,
+          room,
           direction: 'rx',
-          nick: env.nick || peer.nick,
-          fingerprint: env.fingerprint || peer.fingerprint,
-          ghUser: verifiedClaim?.ghUser || null,
-          name: safeName,
-          size: meta.size,
+          nick: transfer.nick,
+          fingerprint: transfer.fingerprint,
+          ghUser: transfer.ghUser,
+          name: info.safeName,
+          size: info.size,
           transferred: 0,
           verified: true
         })
@@ -3016,6 +4294,81 @@ export class PeerMesh extends EventTarget {
       default:
         break
     }
+  }
+
+  async acceptFileTransfer (transferId) {
+    const cleanId = String(transferId || '').trim().toLowerCase()
+    const offer = this.pendingFileOffers.get(cleanId)
+    if (!offer) return false
+    this.pendingFileOffers.delete(cleanId)
+    const peer = this.peers.get(offer.from)
+    if (!peer || peer.dtlsStatus !== 'verified' || peer.chatChannel?.readyState !== 'open') {
+      return false
+    }
+    const verifiedClaim = this.verifiedClaimsByPeerId.get(peer.peerId) || null
+    const transfer = this.#allocateIncomingFileSlot(offer, offer.room, peer, offer.env, verifiedClaim)
+    if (!transfer) return false
+
+    this.acceptedFileOfferIds.add(cleanId)
+    const acceptEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'file-accept',
+      room: offer.room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: offer.safeName,
+      meta: { transferId: cleanId }
+    })
+    this.#sendChatEnvelope(peer, acceptEnv)
+
+    this.emit('file-progress', {
+      transferId: cleanId,
+      room: offer.room,
+      direction: 'rx',
+      nick: transfer.nick,
+      fingerprint: transfer.fingerprint,
+      ghUser: transfer.ghUser,
+      name: offer.safeName,
+      size: offer.size,
+      transferred: 0,
+      verified: true
+    })
+    return true
+  }
+
+  async declineFileTransfer (transferId) {
+    const cleanId = String(transferId || '').trim().toLowerCase()
+    const offer = this.pendingFileOffers.get(cleanId)
+    if (!offer) return false
+    this.pendingFileOffers.delete(cleanId)
+    this.acceptedFileOfferIds.delete(cleanId)
+
+    const peer = this.peers.get(offer.from)
+    if (peer && peer.dtlsStatus === 'verified' && peer.chatChannel?.readyState === 'open') {
+      const declineEnv = await signEnvelope(this.identity, {
+        id: randomHex(8),
+        kind: 'file-decline',
+        room: offer.room,
+        from: this.localPeerId,
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        ts: Date.now(),
+        body: offer.safeName,
+        meta: { transferId: cleanId }
+      })
+      this.#sendChatEnvelope(peer, declineEnv)
+    }
+
+    this.emit('file-declined', {
+      transferId: cleanId,
+      room: offer.room,
+      direction: 'rx',
+      peerId: offer.from,
+      name: offer.safeName
+    })
+    return true
   }
 
   async #handleBinaryFileChunk (peer, arrayBuffer) {
@@ -3079,6 +4432,7 @@ export class PeerMesh extends EventTarget {
         transfer.inactivityTimer = null
       }
       this.incomingFiles.delete(transfer.transferId)
+      this.acceptedFileOfferIds.delete(transfer.transferId)
 
       const safeMime = sanitizeFileMime(transfer.mime)
       const blob = new Blob(transfer.chunks, { type: safeMime })
@@ -3204,9 +4558,29 @@ export class PeerMesh extends EventTarget {
     }
   }
 
-  async sendRoomMessage (room, body, kind = 'msg') {
+  #normalizeReplyMeta (replyTo) {
+    if (!replyTo || typeof replyTo !== 'object' || typeof replyTo.id !== 'string' || !replyTo.id) {
+      return null
+    }
+    return {
+      id: replyTo.id.slice(0, 64),
+      author: String(replyTo.author || '').slice(0, 48),
+      body: String(replyTo.body || '').slice(0, 240)
+    }
+  }
+
+  async sendRoomMessage (room, body, kind = 'msg', options = {}) {
+    if (isDmRoom(room)) {
+      return this.sendDirectThreadMessage(room, body, options)
+    }
     const safeBody = String(body ?? '').slice(0, MAX_ENVELOPE_BODY_CHARS)
     const claimBundle = this.#buildClaimBundle()
+    const replyMeta = this.#normalizeReplyMeta(options?.replyTo)
+    const metaObj = {}
+    if (claimBundle) metaObj.claim = claimBundle
+    if (replyMeta) metaObj.replyTo = replyMeta
+    const meta = Object.keys(metaObj).length > 0 ? metaObj : null
+
     const envelope = await signEnvelope(this.identity, {
       id: randomHex(8),
       kind,
@@ -3216,11 +4590,15 @@ export class PeerMesh extends EventTarget {
       fingerprint: this.identity.fingerprint,
       ts: Date.now(),
       body: safeBody,
-      meta: claimBundle ? { claim: claimBundle } : null
+      meta
     })
 
     this.#rememberKnownEnvelopeId(room, envelope.id)
     await saveRoomEnvelope(room, envelope)
+
+    const wireEnvelope = this.relayEnvelopes && this.defaultEnvelopeTtl > 0
+      ? { ...envelope, ttl: this.defaultEnvelopeTtl }
+      : envelope
 
     let delivered = 0
     const roomMembers = this.roomPeers.get(room)
@@ -3228,7 +4606,8 @@ export class PeerMesh extends EventTarget {
       for (const peerId of roomMembers.keys()) {
         if (peerId === this.localPeerId) continue
         const peer = this.peers.get(peerId)
-        if (peer && this.#sendChatEnvelope(peer, envelope)) {
+        if (!peer || !this.#isPeerAuthorizedForRoom(room, peer)) continue
+        if (this.#sendChatEnvelope(peer, wireEnvelope)) {
           delivered += 1
         }
       }
@@ -3241,41 +4620,431 @@ export class PeerMesh extends EventTarget {
     }
   }
 
-  async sendDirectMessage (room, targetQuery, body) {
+  async sendDirectMessage (room, targetQuery, body, options = {}) {
     const matches = this.#findMatchingPeers(targetQuery)
     if (matches.length === 0) {
-      return { delivered: 0, targetHandle: null }
+      return { delivered: 0, targetHandle: null, dmRoom: null }
     }
     const target = matches[0]
+    const dmRoom = buildDmRoomId(this.identity.fingerprint, target.fingerprint)
     const safeBody = String(body ?? '').slice(0, MAX_ENVELOPE_BODY_CHARS)
     const claimBundle = this.#buildClaimBundle()
+    const replyMeta = this.#normalizeReplyMeta(options?.replyTo)
+    const metaObj = { dmRoom }
+    if (claimBundle) metaObj.claim = claimBundle
+    if (replyMeta) metaObj.replyTo = replyMeta
+
     const envelope = await signEnvelope(this.identity, {
       id: randomHex(8),
       kind: 'dm',
-      room,
+      room: room || dmRoom,
       from: this.localPeerId,
       nick: this.identity.nick,
       fingerprint: this.identity.fingerprint,
       ts: Date.now(),
       body: safeBody,
-      meta: claimBundle ? { claim: claimBundle } : null
+      meta: metaObj
     })
+
+    this.#rememberKnownEnvelopeId(dmRoom, envelope.id)
+    await saveRoomEnvelope(dmRoom, envelope)
+
     const ok = this.#sendChatEnvelope(target, envelope)
     return {
       envelope,
+      dmRoom,
+      targetFingerprint: target.fingerprint,
       ghUser: this.delegation?.ghUser || null,
       delivered: ok ? 1 : 0,
       targetHandle: this.getPeerDisplayHandle(target.peerId, target.nick, target.fingerprint)
     }
   }
 
+  async sendDirectThreadMessage (dmRoom, body, options = {}) {
+    const parts = String(dmRoom || '').toLowerCase().split(':')
+    const localFp = this.identity.fingerprint.toLowerCase()
+    const targetFp = parts[1] === localFp ? parts[2] : parts[1]
+    const matches = targetFp ? this.#findMatchingPeers(targetFp) : []
+    const target = matches[0] || null
+
+    const safeBody = String(body ?? '').slice(0, MAX_ENVELOPE_BODY_CHARS)
+    const claimBundle = this.#buildClaimBundle()
+    const replyMeta = this.#normalizeReplyMeta(options?.replyTo)
+    const metaObj = { dmRoom }
+    if (claimBundle) metaObj.claim = claimBundle
+    if (replyMeta) metaObj.replyTo = replyMeta
+
+    const envelope = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'dm',
+      room: dmRoom,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: safeBody,
+      meta: metaObj
+    })
+
+    this.#rememberKnownEnvelopeId(dmRoom, envelope.id)
+    await saveRoomEnvelope(dmRoom, envelope)
+
+    const ok = target ? this.#sendChatEnvelope(target, envelope) : false
+    return {
+      envelope,
+      dmRoom,
+      targetFingerprint: target?.fingerprint || targetFp || '',
+      ghUser: this.delegation?.ghUser || null,
+      delivered: ok ? 1 : 0,
+      targetHandle: target ? this.getPeerDisplayHandle(target.peerId, target.nick, target.fingerprint) : (targetFp ? `~peer#${targetFp}` : null)
+    }
+  }
+
+  async sendReaction (room, targetId, emoji) {
+    const cleanEmoji = String(emoji || '').trim()
+    if (!ALLOWED_REACTION_EMOJIS.includes(cleanEmoji)) {
+      throw new Error('Unsupported reaction emoji')
+    }
+    if (typeof targetId !== 'string' || !targetId) {
+      throw new Error('Missing target message ID for reaction')
+    }
+    const claimBundle = this.#buildClaimBundle()
+    const metaObj = { targetId }
+    if (claimBundle) metaObj.claim = claimBundle
+
+    const envelope = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'react',
+      room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: cleanEmoji,
+      meta: metaObj
+    })
+
+    this.#rememberKnownEnvelopeId(room, envelope.id)
+    await saveRoomEnvelope(room, envelope)
+
+    let delivered = 0
+    if (isDmRoom(room)) {
+      const parts = room.toLowerCase().split(':')
+      const localFp = this.identity.fingerprint.toLowerCase()
+      const targetFp = parts[1] === localFp ? parts[2] : parts[1]
+      const target = targetFp ? this.#findMatchingPeers(targetFp)[0] : null
+      if (target && this.#sendChatEnvelope(target, envelope)) {
+        delivered += 1
+      }
+    } else {
+      const wireEnvelope = this.relayEnvelopes && this.defaultEnvelopeTtl > 0
+        ? { ...envelope, ttl: this.defaultEnvelopeTtl }
+        : envelope
+      const roomMembers = this.roomPeers.get(room)
+      if (roomMembers) {
+        for (const peerId of roomMembers.keys()) {
+          if (peerId === this.localPeerId) continue
+          const peer = this.peers.get(peerId)
+          if (peer && this.#isPeerAuthorizedForRoom(room, peer) && this.#sendChatEnvelope(peer, wireEnvelope)) {
+            delivered += 1
+          }
+        }
+      }
+    }
+
+    return {
+      envelope,
+      ghUser: this.delegation?.ghUser || null,
+      delivered
+    }
+  }
+
+  #resolvePeerTargetsForInvite (targetQueries = []) {
+    const resolved = new Map()
+    const unresolved = []
+
+    for (const rawQ of targetQueries) {
+      const q = String(rawQ || '').trim()
+      if (!q) continue
+      const directMatches = this.#findMatchingPeers(q)
+      if (directMatches.length > 0) {
+        const p = directMatches[0]
+        const key = p.pubkey || p.peerId
+        if (!resolved.has(key)) {
+          resolved.set(key, {
+            peerId: p.peerId,
+            pubkey: p.pubkey || '',
+            fingerprint: (p.fingerprint || '').toLowerCase(),
+            nostrPubkey: p.nostrPubkey || '',
+            displayHandle: this.getPeerDisplayHandle(p.peerId, p.nick, p.fingerprint),
+            livePeer: p
+          })
+        }
+        continue
+      }
+
+      const qLower = q.toLowerCase()
+      const qClean = qLower.replace(/^[@~]/, '')
+      let foundMeta = null
+      for (const members of this.roomPeers.values()) {
+        for (const [peerId, meta] of members.entries()) {
+          if (peerId === this.localPeerId) continue
+          const claim = this.verifiedClaimsByPeerId.get(peerId) || meta.claim
+          const tag = `${meta.nick}#${meta.fingerprint}`.toLowerCase()
+          const tildeTag = `~${tag}`
+          const atTag = claim?.ghUser ? `@${claim.ghUser.toLowerCase()}` : ''
+          if (
+            peerId.toLowerCase() === qLower ||
+            meta.nick.toLowerCase() === qClean ||
+            tag === qClean ||
+            tildeTag === qLower ||
+            (atTag && (atTag === qLower || claim.ghUser.toLowerCase() === qClean)) ||
+            meta.fingerprint.toLowerCase() === qClean
+          ) {
+            foundMeta = {
+              peerId,
+              pubkey: meta.pubkey || '',
+              fingerprint: (meta.fingerprint || '').toLowerCase(),
+              nostrPubkey: meta.nostrPubkey || '',
+              displayHandle: claim?.ghUser ? `@${claim.ghUser}` : `~${meta.nick}#${meta.fingerprint}`,
+              livePeer: this.peers.get(peerId) || null
+            }
+            break
+          }
+        }
+        if (foundMeta) break
+      }
+
+      if (foundMeta) {
+        const key = foundMeta.pubkey || foundMeta.peerId
+        if (!resolved.has(key)) resolved.set(key, foundMeta)
+      } else {
+        unresolved.push(q)
+      }
+    }
+
+    return { targets: [...resolved.values()], unresolved }
+  }
+
+  async #deliverChannelInvite (room, inviteEnv, target) {
+    let sentDc = false
+    if (target.livePeer) {
+      sentDc = this.#sendChatEnvelope(target.livePeer, inviteEnv)
+    }
+    const sharedRoom = this.#getSharedRooms(target.peerId)[0] || [...this.joinedRooms][0] || '#lobby'
+    if (!sentDc && sharedRoom) {
+      await this.signaling.publishRoomEphemeral(sharedRoom, {
+        msgId: randomHex(8),
+        ts: Date.now(),
+        type: 'channel-invite',
+        room: sharedRoom,
+        from: this.localPeerId,
+        to: target.peerId,
+        inviteEnv
+      }, target.nostrPubkey || null).catch(() => {})
+    }
+    return sentDc
+  }
+
+  async createPrivateChannel (targetQueries = []) {
+    const { targets, unresolved } = this.#resolvePeerTargetsForInvite(targetQueries)
+    const room = `#priv-${randomHex(5)}`
+    const localHandle = this.getLocalDisplayHandle()
+
+    const members = [this.identity.pubkey]
+    const allowedFingerprints = [this.identity.fingerprint.toLowerCase()]
+    const memberHandles = [localHandle]
+
+    for (const t of targets) {
+      if (t.pubkey && !members.includes(t.pubkey)) members.push(t.pubkey)
+      if (t.fingerprint && !allowedFingerprints.includes(t.fingerprint)) allowedFingerprints.push(t.fingerprint)
+      if (t.displayHandle && !memberHandles.includes(t.displayHandle)) memberHandles.push(t.displayHandle)
+    }
+
+    const aclEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'channel-acl',
+      room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: room,
+      meta: {
+        seq: 1,
+        creatorHandle: localHandle,
+        members,
+        allowedFingerprints,
+        memberHandles
+      }
+    })
+
+    await this.#verifyAndApplyChannelAcl(aclEnv)
+    this.#rememberKnownEnvelopeId(room, aclEnv.id)
+    await saveRoomEnvelope(room, aclEnv)
+    this.joinRoom(room)
+
+    const inviteEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'channel-invite',
+      room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: room,
+      meta: {
+        aclEnv,
+        inviterHandle: localHandle,
+        memberHandles
+      }
+    })
+
+    for (const t of targets) {
+      await this.#deliverChannelInvite(room, inviteEnv, t)
+    }
+
+    const invitedHandles = targets.map((t) => t.displayHandle)
+    return {
+      room,
+      invited: invitedHandles,
+      invitedHandles,
+      unresolved,
+      memberHandles
+    }
+  }
+
+  async inviteToPrivateChannel (room, targetQueries = []) {
+    if (!isPrivateChannelName(room)) {
+      throw new Error('Invites are only needed for private #priv-* channels')
+    }
+    const info = this.privateRooms.get(room)
+    if (!info) {
+      throw new Error(`Unknown private channel ${room}`)
+    }
+    if (info.creatorPubkey !== this.identity.pubkey) {
+      throw new Error('Only the private channel creator can add new members to the signed invite list')
+    }
+
+    const { targets, unresolved } = this.#resolvePeerTargetsForInvite(targetQueries)
+    if (targets.length === 0) {
+      return {
+        room,
+        added: [],
+        invitedHandles: [],
+        unresolved,
+        memberHandles: [...info.memberHandles]
+      }
+    }
+
+    const members = [...info.members]
+    const allowedFingerprints = [...info.allowedFingerprints]
+    const memberHandles = [...info.memberHandles]
+    const newlyAddedTargets = []
+
+    for (const t of targets) {
+      const wasMember = (t.pubkey && members.includes(t.pubkey)) ||
+        (t.fingerprint && allowedFingerprints.includes(t.fingerprint))
+      if (t.pubkey && !members.includes(t.pubkey)) members.push(t.pubkey)
+      if (t.fingerprint && !allowedFingerprints.includes(t.fingerprint)) allowedFingerprints.push(t.fingerprint)
+      if (t.displayHandle && !memberHandles.includes(t.displayHandle)) memberHandles.push(t.displayHandle)
+      if (!wasMember) newlyAddedTargets.push(t)
+    }
+
+    if (newlyAddedTargets.length === 0) {
+      return {
+        room,
+        added: [],
+        invitedHandles: [],
+        unresolved,
+        memberHandles
+      }
+    }
+
+    const nextSeq = info.seq + 1
+    const localHandle = this.getLocalDisplayHandle()
+    const aclEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'channel-acl',
+      room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: room,
+      meta: {
+        seq: nextSeq,
+        creatorHandle: localHandle,
+        members,
+        allowedFingerprints,
+        memberHandles
+      }
+    })
+
+    await this.#verifyAndApplyChannelAcl(aclEnv)
+    this.#rememberKnownEnvelopeId(room, aclEnv.id)
+    await saveRoomEnvelope(room, aclEnv)
+
+    const wireAcl = this.relayEnvelopes && this.defaultEnvelopeTtl > 0
+      ? { ...aclEnv, ttl: this.defaultEnvelopeTtl }
+      : aclEnv
+
+    const roomMembers = this.roomPeers.get(room)
+    if (roomMembers) {
+      for (const peerId of roomMembers.keys()) {
+        if (peerId === this.localPeerId) continue
+        const peer = this.peers.get(peerId)
+        if (peer) this.#sendChatEnvelope(peer, wireAcl)
+      }
+    }
+
+    const inviteEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'channel-invite',
+      room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: room,
+      meta: {
+        aclEnv,
+        inviterHandle: localHandle,
+        memberHandles
+      }
+    })
+
+    for (const t of newlyAddedTargets) {
+      await this.#deliverChannelInvite(room, inviteEnv, t)
+    }
+
+    const addedHandles = newlyAddedTargets.map((t) => t.displayHandle)
+    return {
+      room,
+      added: addedHandles,
+      invitedHandles: addedHandles,
+      unresolved,
+      memberHandles
+    }
+  }
+
   sendTyping (room, active) {
+    if (isDmRoom(room)) {
+      const parts = room.toLowerCase().split(':')
+      const localFp = this.identity.fingerprint.toLowerCase()
+      const targetFp = parts[1] === localFp ? parts[2] : parts[1]
+      const target = targetFp ? this.#findMatchingPeers(targetFp)[0] : null
+      if (target) {
+        this.#sendTelemetry(target, { t: 'typing', room, active })
+      }
+      return
+    }
     const roomMembers = this.roomPeers.get(room)
     if (!roomMembers) return
     for (const peerId of roomMembers.keys()) {
       if (peerId === this.localPeerId) continue
       const peer = this.peers.get(peerId)
-      if (peer) {
+      if (peer && this.#isPeerAuthorizedForRoom(room, peer)) {
         this.#sendTelemetry(peer, { t: 'typing', room, active })
       }
     }
@@ -3286,6 +5055,9 @@ export class PeerMesh extends EventTarget {
     const qClean = q.replace(/^[@~]/, '')
     const matches = []
     for (const peer of this.peers.values()) {
+      if (this.isPeerBlocked({ peerId: peer.peerId, pubkey: peer.pubkey, fingerprint: peer.fingerprint })) {
+        continue
+      }
       const claim = this.verifiedClaimsByPeerId.get(peer.peerId)
       const tag = `${peer.nick}#${peer.fingerprint}`.toLowerCase()
       const tildeTag = `~${tag}`
@@ -3343,7 +5115,83 @@ export class PeerMesh extends EventTarget {
     })
   }
 
-  async sendFileToRoom (room, file) {
+  async #streamOutgoingOfferToPeer (outOffer, peer) {
+    const metaEnv = await signEnvelope(this.identity, {
+      id: randomHex(8),
+      kind: 'file-meta',
+      room: outOffer.room,
+      from: this.localPeerId,
+      nick: this.identity.nick,
+      fingerprint: this.identity.fingerprint,
+      ts: Date.now(),
+      body: outOffer.safeName,
+      meta: {
+        transferId: outOffer.transferId,
+        name: outOffer.safeName,
+        size: outOffer.size,
+        mime: outOffer.safeMime,
+        sha256: outOffer.sha256,
+        totalChunks: outOffer.totalChunks
+      }
+    })
+    this.#sendChatEnvelope(peer, metaEnv)
+
+    const { bytes, totalChunks, transferId, room, safeName, safeMime, size, sha256 } = outOffer
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_SIZE
+      const end = Math.min(start + CHUNK_SIZE, bytes.byteLength)
+      const slice = bytes.subarray(start, end)
+      const packet = packFileChunk(transferId, idx, totalChunks, slice)
+
+      const dc = peer.chatChannel
+      if (!dc || dc.readyState !== 'open' || peer.dtlsStatus !== 'verified') return
+      if (dc.bufferedAmount > BUFFER_HIGH_WATER) {
+        await waitForBufferLow(dc)
+      }
+      if (dc.readyState === 'open' && peer.dtlsStatus === 'verified') {
+        dc.send(packet)
+        peer.chatTxBytes += packet.byteLength
+        this.totals.chatTxBytes += packet.byteLength
+      }
+      this.emit('counters-updated', { totals: this.totals })
+      this.emit('file-progress', {
+        transferId,
+        room,
+        direction: 'tx',
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        ghUser: this.delegation?.ghUser || null,
+        name: safeName,
+        size,
+        transferred: end,
+        peerCount: outOffer.streamedPeerIds.size,
+        verified: true
+      })
+    }
+
+    if (!outOffer.completedEmitted) {
+      outOffer.completedEmitted = true
+      this.emit('file-complete', {
+        transferId,
+        room,
+        direction: 'tx',
+        from: this.localPeerId,
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        ghUser: this.delegation?.ghUser || null,
+        name: safeName,
+        size,
+        mime: safeMime,
+        sha256,
+        blob: new Blob([bytes], { type: safeMime }),
+        peerCount: outOffer.streamedPeerIds.size,
+        verified: true,
+        ts: Date.now()
+      })
+    }
+  }
+
+  async sendFileToRoom (room, file, options = {}) {
     if (!file || file.size === 0) {
       throw new Error('Cannot send an empty file')
     }
@@ -3352,13 +5200,29 @@ export class PeerMesh extends EventTarget {
     }
 
     const targets = []
-    const roomMembers = this.roomPeers.get(room)
-    if (roomMembers) {
-      for (const peerId of roomMembers.keys()) {
-        if (peerId === this.localPeerId) continue
-        const peer = this.peers.get(peerId)
-        if (peer && peer.dtlsStatus === 'verified' && peer.chatChannel && peer.chatChannel.readyState === 'open') {
-          targets.push(peer)
+    if (isDmRoom(room)) {
+      const parts = room.toLowerCase().split(':')
+      const localFp = this.identity.fingerprint.toLowerCase()
+      const targetFp = parts[1] === localFp ? parts[2] : parts[1]
+      const peer = targetFp ? this.#findMatchingPeers(targetFp)[0] : null
+      if (peer && peer.dtlsStatus === 'verified' && peer.chatChannel?.readyState === 'open') {
+        targets.push(peer)
+      }
+    } else {
+      const roomMembers = this.roomPeers.get(room)
+      if (roomMembers) {
+        for (const peerId of roomMembers.keys()) {
+          if (peerId === this.localPeerId) continue
+          const peer = this.peers.get(peerId)
+          if (
+            peer &&
+            peer.dtlsStatus === 'verified' &&
+            peer.chatChannel &&
+            peer.chatChannel.readyState === 'open' &&
+            this.#isPeerAuthorizedForRoom(room, peer)
+          ) {
+            targets.push(peer)
+          }
         }
       }
     }
@@ -3370,6 +5234,99 @@ export class PeerMesh extends EventTarget {
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE)
     const safeName = String(file.name || 'file.bin').replace(/[/\\]/g, '_').slice(0, 128) || 'file.bin'
     const safeMime = sanitizeFileMime(file.type)
+    const bytes = new Uint8Array(buffer)
+    const useOptIn = options.requireAccept ?? this.requireFileAccept
+
+    if (useOptIn) {
+      const offerEnv = await signEnvelope(this.identity, {
+        id: randomHex(8),
+        kind: 'file-offer',
+        room,
+        from: this.localPeerId,
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        ts: Date.now(),
+        body: safeName,
+        meta: {
+          transferId,
+          name: safeName,
+          size: file.size,
+          mime: safeMime,
+          sha256: hashed.sha256,
+          totalChunks
+        }
+      })
+
+      const allowedPeerIds = new Set(targets.map((p) => p.peerId))
+      const outOffer = {
+        transferId,
+        room,
+        safeName,
+        safeMime,
+        size: file.size,
+        sha256: hashed.sha256,
+        totalChunks,
+        bytes,
+        allowedPeerIds,
+        streamedPeerIds: new Set(),
+        declinedPeerIds: new Set(),
+        completedEmitted: false,
+        createdAt: Date.now()
+      }
+      this.outgoingFileOffers.set(transferId, outOffer)
+
+      for (const peer of targets) {
+        this.#sendChatEnvelope(peer, offerEnv)
+      }
+
+      this.logWire('SCTP', `TX file-offer ${safeName} (${file.size} B) -> ${targets.length} peer(s) awaiting accept`, {
+        room,
+        transferId
+      })
+
+      this.emit('file-progress', {
+        transferId,
+        room,
+        direction: 'tx',
+        nick: this.identity.nick,
+        fingerprint: this.identity.fingerprint,
+        ghUser: this.delegation?.ghUser || null,
+        name: safeName,
+        size: file.size,
+        transferred: 0,
+        peerCount: targets.length,
+        awaitingAccept: targets.length > 0,
+        verified: true
+      })
+
+      if (targets.length === 0) {
+        this.outgoingFileOffers.delete(transferId)
+        this.emit('file-complete', {
+          transferId,
+          room,
+          direction: 'tx',
+          from: this.localPeerId,
+          nick: this.identity.nick,
+          fingerprint: this.identity.fingerprint,
+          ghUser: this.delegation?.ghUser || null,
+          name: safeName,
+          size: file.size,
+          mime: safeMime,
+          sha256: hashed.sha256,
+          blob: new Blob([bytes], { type: safeMime }),
+          peerCount: 0,
+          verified: true,
+          ts: Date.now()
+        })
+      }
+
+      return {
+        transferId,
+        deliveredPeers: targets.length,
+        sha256: hashed.sha256,
+        awaitingAccept: targets.length > 0
+      }
+    }
 
     const metaEnv = await signEnvelope(this.identity, {
       id: randomHex(8),
@@ -3412,8 +5369,6 @@ export class PeerMesh extends EventTarget {
       peerCount: targets.length,
       verified: true
     })
-
-    const bytes = new Uint8Array(buffer)
 
     for (let idx = 0; idx < totalChunks; idx++) {
       const start = idx * CHUNK_SIZE
@@ -3497,6 +5452,7 @@ export class PeerMesh extends EventTarget {
     if (this.pingTimer) clearInterval(this.pingTimer)
     if (this.statsTimer) clearInterval(this.statsTimer)
     if (this.presenceTimer) clearInterval(this.presenceTimer)
+    if (this.gossipTimer) clearInterval(this.gossipTimer)
     if (this._iceRefreshTimer) {
       clearTimeout(this._iceRefreshTimer)
       this._iceRefreshTimer = null
@@ -3514,6 +5470,9 @@ export class PeerMesh extends EventTarget {
       this._netConn.removeEventListener('change', this._onNetConnChange)
     }
     try { this.tabChannel?.close() } catch {}
+    this.pendingFileOffers.clear()
+    this.outgoingFileOffers.clear()
+    this.acceptedFileOfferIds.clear()
     for (const transferId of [...this.incomingFiles.keys()]) {
       this.#abortIncomingTransfer(transferId)
     }

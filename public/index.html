@@ -8,6 +8,7 @@
     <meta property="og:title" content="chat.codin.gg" />
     <meta property="og:description" content="Zero-dependency peer-to-peer IRC/Slack web client and WebRTC DataChannel signaling relay." />
     <meta property="og:type" content="website" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://ice.codin.gg https://api.github.com wss: ws:; manifest-src 'self'; media-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'" />
     <meta name="theme-color" content="#0a0a0a" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -75,6 +76,14 @@
           </form>
         </section>
 
+        <section id="dm-section" class="sidebar-section" aria-label="Direct messages" hidden>
+          <div class="section-head">
+            <h2 class="section-title">Direct Messages</h2>
+            <span id="dm-count" class="mono muted-meta">0</span>
+          </div>
+          <ul id="dm-list" class="channel-list dm-list" role="list"></ul>
+        </section>
+
         <section class="sidebar-section peers-section" aria-label="Direct peers">
           <div class="section-head">
             <h2 class="section-title">Direct Peers</h2>
@@ -111,6 +120,9 @@
             <span id="active-channel-meta" class="topbar-meta mono">0 peers · P2P DTLS/SCTP</span>
           </div>
           <div class="topbar-actions">
+            <button id="channel-invite-btn" type="button" class="btn-ghost btn-sm" hidden title="Invite more users to this private channel (/invite)">
+              + Invite
+            </button>
             <button id="pwa-install-btn" type="button" class="btn-ghost btn-sm" hidden>
               <span class="label-full">Install</span>
               <span class="label-compact" aria-hidden="true">App</span>
@@ -146,6 +158,15 @@
         </section>
 
         <div id="typing-bar" class="typing-bar mono" aria-live="polite"></div>
+
+        <div id="reply-bar" class="reply-bar" hidden>
+          <div class="reply-bar-info">
+            <span class="reply-bar-label mono">Replying to</span>
+            <span id="reply-bar-author" class="reply-bar-author mono"></span>
+            <span id="reply-bar-preview" class="reply-bar-preview"></span>
+          </div>
+          <button id="reply-cancel-btn" type="button" class="btn-ghost btn-sm" aria-label="Cancel reply">Cancel</button>
+        </div>
 
         <form id="composer-form" class="composer" autocomplete="off">
           <input id="file-input" type="file" hidden />
@@ -285,6 +306,36 @@
             <code id="modal-peer-id" class="fp-box mono"></code>
           </div>
 
+          <div class="modal-field">
+            <span class="field-label">Network Privacy (WebRTC ICE Policy)</span>
+            <div class="field-row claim-summary-row">
+              <span id="ice-relay-status" class="mono detail-value">Direct P2P + TURN fallback</span>
+              <button id="ice-relay-toggle-btn" type="button" class="btn-ghost btn-sm" aria-pressed="false">Hide IP (TURN)</button>
+            </div>
+          </div>
+
+          <div class="modal-field">
+            <label for="backup-passphrase-input" class="field-label">Encrypted Identity Backup (PBKDF2 + AES-256-GCM)</label>
+            <div class="field-row">
+              <input
+                id="backup-passphrase-input"
+                type="password"
+                class="text-input mono"
+                placeholder="Passphrase (min 8 chars)"
+                autocomplete="new-password"
+              />
+              <button id="export-backup-btn" type="button" class="btn-ghost btn-sm">Export</button>
+              <button id="import-backup-btn" type="button" class="btn-ghost btn-sm">Import</button>
+              <input id="import-backup-file" type="file" accept=".json,application/json" hidden />
+            </div>
+            <span id="backup-status" class="muted-meta mono" aria-live="polite">Private key stored non-extractable in IndexedDB.</span>
+          </div>
+
+          <div id="blocked-peers-field" class="modal-field" hidden>
+            <span class="field-label">Blocked Peers</span>
+            <ul id="blocked-peers-list" class="blocked-peers-list mono" role="list"></ul>
+          </div>
+
           <div class="modal-actions">
             <button id="copy-fp-btn" type="button" class="btn-ghost btn-sm">Copy Fingerprint</button>
             <button id="rotate-key-btn" type="button" class="btn-danger btn-sm">Rotate Keypair</button>
@@ -366,6 +417,33 @@
             <span></span>
             <button id="ios-install-done" type="button" class="btn-primary btn-sm">Done</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Private Channel Invite Modal -->
+    <div id="invite-modal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
+        <header class="modal-header">
+          <h2 id="invite-modal-title" class="modal-title">Invite to Private Channel</h2>
+          <button id="invite-modal-close" type="button" class="btn-ghost btn-sm">Close</button>
+        </header>
+        <div class="modal-body">
+          <form id="invite-form" class="modal-field" autocomplete="off">
+            <label for="invite-input" class="field-label">Add users by @github handle or ~nick#fp</label>
+            <div class="field-row">
+              <input
+                id="invite-input"
+                type="text"
+                class="text-input mono"
+                placeholder="@user1 @user2"
+                required
+              />
+              <button type="submit" class="btn-primary btn-sm">Invite</button>
+            </div>
+            <div id="invite-peer-suggestions" class="invite-suggestions"></div>
+            <span id="invite-status" class="muted-meta mono" aria-live="polite">Only invited members can connect or sync messages in this room.</span>
+          </form>
         </div>
       </div>
     </div>

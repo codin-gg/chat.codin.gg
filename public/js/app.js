@@ -1,6 +1,11 @@
 import {
+  ALLOWED_REACTION_EMOJIS,
   PeerMesh,
   SAFE_INLINE_MIMES,
+  buildDmRoomId,
+  exportEncryptedIdentityBackup,
+  importEncryptedIdentityBackup,
+  isDmRoom,
   loadOrCreateIdentity,
   rotateIdentity,
   sanitizeFileMime
@@ -13,6 +18,7 @@ import {
 
 const THEME_STORAGE_KEY = 'chat.codin.gg:theme:v1'
 const NOTIFY_STORAGE_KEY = 'chat.codin.gg:notify:v1'
+const DM_THREADS_STORAGE_KEY = 'chat.codin.gg:dm-threads:v1'
 const DEFAULT_CHANNELS = ['#lobby', '#general', '#webrtc']
 const DELEGATION_TTL_SECONDS = 7 * 24 * 60 * 60
 const INSPECTOR_OVERLAY_MAX_WIDTH = 1120
@@ -34,12 +40,16 @@ const els = {
   channelList: document.getElementById('channel-list'),
   joinChannelForm: document.getElementById('join-channel-form'),
   joinChannelInput: document.getElementById('join-channel-input'),
+  dmSection: document.getElementById('dm-section'),
+  dmCount: document.getElementById('dm-count'),
+  dmList: document.getElementById('dm-list'),
   peerCountBadge: document.getElementById('peer-count-badge'),
   peerList: document.getElementById('peer-list'),
   peerEmpty: document.getElementById('peer-empty'),
   copyInviteBtn: document.getElementById('copy-invite-btn'),
   activeChannelTitle: document.getElementById('active-channel-title'),
   activeChannelMeta: document.getElementById('active-channel-meta'),
+  channelInviteBtn: document.getElementById('channel-invite-btn'),
   pwaInstallBtn: document.getElementById('pwa-install-btn'),
   notifyToggleBtn: document.getElementById('notify-toggle-btn'),
   notifyLabelFull: document.getElementById('notify-label-full'),
@@ -56,6 +66,10 @@ const els = {
   dropOverlay: document.getElementById('drop-overlay'),
   messageStream: document.getElementById('message-stream'),
   typingBar: document.getElementById('typing-bar'),
+  replyBar: document.getElementById('reply-bar'),
+  replyBarAuthor: document.getElementById('reply-bar-author'),
+  replyBarPreview: document.getElementById('reply-bar-preview'),
+  replyCancelBtn: document.getElementById('reply-cancel-btn'),
   composerForm: document.getElementById('composer-form'),
   composerInput: document.getElementById('composer-input'),
   attachFileBtn: document.getElementById('attach-file-btn'),
@@ -79,6 +93,15 @@ const els = {
   modalKeyAlg: document.getElementById('modal-key-alg'),
   modalFullFp: document.getElementById('modal-full-fp'),
   modalPeerId: document.getElementById('modal-peer-id'),
+  iceRelayStatus: document.getElementById('ice-relay-status'),
+  iceRelayToggleBtn: document.getElementById('ice-relay-toggle-btn'),
+  backupPassphraseInput: document.getElementById('backup-passphrase-input'),
+  exportBackupBtn: document.getElementById('export-backup-btn'),
+  importBackupBtn: document.getElementById('import-backup-btn'),
+  importBackupFile: document.getElementById('import-backup-file'),
+  backupStatus: document.getElementById('backup-status'),
+  blockedPeersField: document.getElementById('blocked-peers-field'),
+  blockedPeersList: document.getElementById('blocked-peers-list'),
   copyFpBtn: document.getElementById('copy-fp-btn'),
   rotateKeyBtn: document.getElementById('rotate-key-btn'),
   claimModal: document.getElementById('claim-modal'),
@@ -96,7 +119,13 @@ const els = {
   claimSubmitBtn: document.getElementById('claim-submit-btn'),
   iosInstallModal: document.getElementById('ios-install-modal'),
   iosInstallClose: document.getElementById('ios-install-close'),
-  iosInstallDone: document.getElementById('ios-install-done')
+  iosInstallDone: document.getElementById('ios-install-done'),
+  inviteModal: document.getElementById('invite-modal'),
+  inviteModalClose: document.getElementById('invite-modal-close'),
+  inviteForm: document.getElementById('invite-form'),
+  inviteInput: document.getElementById('invite-input'),
+  invitePeerSuggestions: document.getElementById('invite-peer-suggestions'),
+  inviteStatus: document.getElementById('invite-status')
 }
 
 const state = {
@@ -110,6 +139,14 @@ const state = {
   loadedCacheRooms: new Set(),
   /** @type {Map<string, number>} */
   unreadByRoom: new Map(),
+  /** @type {Map<string, { dmRoom: string, fingerprint: string, peerHandle: string, peerId: string, updatedAt: number }>} */
+  dmThreads: new Map(),
+  /** @type {Map<string, Map<string, Map<string, { handle: string, isSelf: boolean }>>>} */
+  reactionsByMsgId: new Map(),
+  /** @type {Map<string, number>} */
+  ackCountByMsgId: new Map(),
+  /** @type {{ id: string, author: string, body: string } | null} */
+  replyTarget: null,
   /** @type {Map<string, Map<string, { label: string, timer: number }>>} */
   typingByRoom: new Map(),
   /** @type {Map<string, { el: HTMLElement, fill: HTMLElement, status: HTMLElement, foot: HTMLElement }>} */
@@ -159,9 +196,86 @@ function normalizeRoomInput (raw) {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim().toLowerCase()
   if (!trimmed) return null
+  if (isDmRoom(trimmed)) return trimmed
   const room = trimmed.startsWith('#') ? trimmed : `#${trimmed}`
-  if (!/^#[a-z0-9][a-z0-9._-]{0,31}$/.test(room)) return null
+  if (!/^#[a-z0-9][a-z0-9._-]{0,39}$/.test(room)) return null
   return room
+}
+
+function loadSavedDmThreads () {
+  try {
+    const raw = localStorage.getItem(DM_THREADS_STORAGE_KEY)
+    if (!raw) return
+    const list = JSON.parse(raw)
+    if (!Array.isArray(list)) return
+    for (const item of list) {
+      if (item && isDmRoom(item.dmRoom) && typeof item.peerHandle === 'string') {
+        state.dmThreads.set(item.dmRoom, {
+          dmRoom: item.dmRoom,
+          fingerprint: String(item.fingerprint || '').toLowerCase(),
+          peerHandle: item.peerHandle,
+          peerId: item.peerId || '',
+          updatedAt: Number(item.updatedAt) || Date.now()
+        })
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function persistDmThreads () {
+  try {
+    const list = [...state.dmThreads.values()]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 64)
+    localStorage.setItem(DM_THREADS_STORAGE_KEY, JSON.stringify(list))
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function ensureDmThread ({ dmRoom, fingerprint = '', peerHandle = '', peerId = '', bump = false }) {
+  if (!isDmRoom(dmRoom)) return null
+  const existing = state.dmThreads.get(dmRoom)
+  const cleanFp = String(fingerprint || existing?.fingerprint || '').toLowerCase()
+  const resolvedHandle = peerHandle || existing?.peerHandle || (cleanFp ? `~peer#${cleanFp}` : dmRoom)
+  const next = {
+    dmRoom,
+    fingerprint: cleanFp,
+    peerHandle: resolvedHandle,
+    peerId: peerId || existing?.peerId || '',
+    updatedAt: bump || !existing ? Date.now() : (existing.updatedAt || Date.now())
+  }
+  state.dmThreads.set(dmRoom, next)
+  persistDmThreads()
+  return next
+}
+
+function setReplyTarget (entry) {
+  if (!entry || !entry.id) return
+  const author = formatHandle(entry.ghUser, entry.nick, entry.fingerprint)
+  const cleanBody = String(entry.body || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+  state.replyTarget = {
+    id: entry.id,
+    author,
+    body: cleanBody
+  }
+  if (els.replyBar) {
+    els.replyBarAuthor.textContent = author
+    els.replyBarPreview.textContent = cleanBody
+    els.replyBar.hidden = false
+  }
+  els.composerInput?.focus()
+}
+
+function clearReplyTarget () {
+  state.replyTarget = null
+  if (els.replyBar) {
+    els.replyBar.hidden = true
+    els.replyBarAuthor.textContent = ''
+    els.replyBarPreview.textContent = ''
+  }
 }
 
 function ensureRoomHistory (room) {
@@ -236,6 +350,7 @@ function appendRoomEntry (room, entry) {
     const prev = state.unreadByRoom.get(room) || 0
     state.unreadByRoom.set(room, prev + 1)
     renderChannelList()
+    renderDmList()
   }
   return true
 }
@@ -259,10 +374,11 @@ function insertRoomEntrySorted (room, entry) {
 
   if (room === state.activeRoom) {
     renderActiveStream()
-  } else if (!entry.isSelf && (entry.kind === 'msg' || entry.kind === 'me')) {
+  } else if (!entry.isSelf && (entry.kind === 'msg' || entry.kind === 'me' || entry.kind === 'dm')) {
     const prev = state.unreadByRoom.get(room) || 0
     state.unreadByRoom.set(room, prev + 1)
     renderChannelList()
+    renderDmList()
   }
   return true
 }
@@ -424,6 +540,183 @@ function buildWhoisTable (info) {
   return table
 }
 
+function recordReaction ({ targetId, emoji, actorKey, handle, isSelf = false }) {
+  if (!targetId || !ALLOWED_REACTION_EMOJIS.includes(emoji) || !actorKey) return false
+  let byEmoji = state.reactionsByMsgId.get(targetId)
+  if (!byEmoji) {
+    byEmoji = new Map()
+    state.reactionsByMsgId.set(targetId, byEmoji)
+  }
+  let actors = byEmoji.get(emoji)
+  if (!actors) {
+    actors = new Map()
+    byEmoji.set(emoji, actors)
+  }
+  const prev = actors.get(actorKey)
+  actors.set(actorKey, {
+    handle: handle || prev?.handle || 'peer',
+    isSelf: Boolean(isSelf || prev?.isSelf)
+  })
+  return !prev
+}
+
+function renderReactionsIntoContainer (container, msgId, room) {
+  container.replaceChildren()
+  const byEmoji = state.reactionsByMsgId.get(msgId)
+  if (!byEmoji || byEmoji.size === 0) {
+    container.hidden = true
+    return
+  }
+  container.hidden = false
+  for (const [emoji, actors] of byEmoji.entries()) {
+    if (actors.size === 0) continue
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    const hasSelf = [...actors.values()].some((a) => a.isSelf)
+    btn.className = `reaction-btn mono${hasSelf ? ' is-self' : ''}`
+    const handles = [...actors.values()].map((a) => a.handle).join(', ')
+    btn.title = handles
+    btn.textContent = `${emoji} ${actors.size}`
+    btn.addEventListener('click', () => {
+      triggerMessageReaction(room, msgId, emoji)
+    })
+    container.appendChild(btn)
+  }
+}
+
+function updateMessageReactionsDom (msgId, room) {
+  if (!els.messageStream || room !== state.activeRoom) return
+  for (const row of els.messageStream.querySelectorAll('article.msg-row[data-msg-id]')) {
+    if (row.dataset.msgId === msgId) {
+      const box = row.querySelector('.msg-reactions')
+      if (box) {
+        renderReactionsIntoContainer(box, msgId, room)
+      }
+    }
+  }
+}
+
+function formatDeliveryLabel (delivered, ackCount) {
+  if (ackCount > 0) {
+    return `· ✓ ${ackCount}`
+  }
+  if (typeof delivered === 'number') {
+    return delivered === 0
+      ? '· saved locally'
+      : `· sent (${delivered})`
+  }
+  return ''
+}
+
+function updateMessageAckDom (msgId, ackCount) {
+  if (!els.messageStream) return
+  for (const row of els.messageStream.querySelectorAll('article.msg-row[data-msg-id]')) {
+    if (row.dataset.msgId === msgId) {
+      let del = row.querySelector('.msg-delivery')
+      if (!del) {
+        const header = row.querySelector('.msg-header')
+        if (header) {
+          del = document.createElement('span')
+          del.className = 'msg-delivery mono'
+          header.appendChild(del)
+        }
+      }
+      if (del) {
+        del.textContent = formatDeliveryLabel(1, ackCount)
+        del.classList.add('is-acked')
+      }
+    }
+  }
+}
+
+async function triggerMessageReaction (room, targetId, emoji) {
+  if (!state.mesh || !targetId) return
+  try {
+    await state.mesh.sendReaction(room, targetId, emoji)
+    const localKey = state.mesh.identity.pubkey || state.mesh.identity.fingerprint
+    recordReaction({
+      targetId,
+      emoji,
+      actorKey: localKey,
+      handle: state.mesh.getLocalDisplayHandle(),
+      isSelf: true
+    })
+    updateMessageReactionsDom(targetId, room)
+  } catch (err) {
+    pushSystemNotice(state.activeRoom, `Reaction failed: ${err.message}`, true)
+  }
+}
+
+function buildHelpGuideNode () {
+  const wrap = document.createElement('div')
+  wrap.className = 'help-guide'
+
+  const intro = document.createElement('p')
+  intro.className = 'help-intro'
+  intro.textContent = 'Quick guide — messages and files go directly peer-to-peer between participants with no central chat database.'
+  wrap.appendChild(intro)
+
+  const sections = [
+    {
+      title: '01. Everyday Chat & Direct Messages',
+      items: [
+        ['Click a person', 'Select anyone under Direct Peers to open a private 1-on-1 chat in Direct Messages.'],
+        ['Reply & React', 'Hover or tap any message to quote-reply or add an emoji reaction.'],
+        ['Share Files', 'Click File (or drag & drop) to send photos or files directly. Recipients choose Accept or Decline first.'],
+        ['/nick <name>', 'Change your display name (or click the User button in the top-left).'],
+        ['/join #topic', 'Switch to or create a public channel. Use /leave to exit a channel.']
+      ]
+    },
+    {
+      title: '02. Private Group Channels (No Passwords)',
+      items: [
+        ['/channel @u1 @u2', 'Create a private invite-only group room on the fly. Uninvited users are ignored automatically.'],
+        ['/invite @u3', 'Add more people to your private group anytime (or click + Invite in the top bar).']
+      ]
+    },
+    {
+      title: '03. Identity, Privacy & Safety',
+      items: [
+        ['User button', 'Export/restore an encrypted identity backup file, hide your IP via TURN, or unblock users.'],
+        ['/claim <github>', 'Link your verified @github username using your local SSH key (/unclaim to remove).'],
+        ['/privacy', 'Toggle Hide IP (TURN relay-only mode) so peers never see your direct network address.'],
+        ['/block <user>', 'Mute and disconnect a user locally (/unblock <user> or /blocked to manage).'],
+        ['/notify · /clear', 'Toggle background mention/DM alerts (/notify) or clear local chat history (/clear).'],
+        ['/whois · /gg help', 'Inspect connection & key details (/whois [user]) or ask the @gg-done helper bot (/gg help).']
+      ]
+    }
+  ]
+
+  for (const sec of sections) {
+    const block = document.createElement('div')
+    block.className = 'help-section'
+
+    const heading = document.createElement('h3')
+    heading.className = 'help-heading'
+    heading.textContent = sec.title
+    block.appendChild(heading)
+
+    const dl = document.createElement('dl')
+    dl.className = 'help-list'
+    for (const [cmdLabel, desc] of sec.items) {
+      const row = document.createElement('div')
+      row.className = 'help-row'
+      const dt = document.createElement('dt')
+      dt.className = 'help-cmd mono'
+      dt.textContent = cmdLabel
+      const dd = document.createElement('dd')
+      dd.className = 'help-desc'
+      dd.textContent = desc
+      row.append(dt, dd)
+      dl.appendChild(row)
+    }
+    block.appendChild(dl)
+    wrap.appendChild(block)
+  }
+
+  return wrap
+}
+
 function buildFileCard (entry) {
   const card = document.createElement('div')
   card.className = 'file-card'
@@ -456,17 +749,66 @@ function buildFileCard (entry) {
   foot.className = 'file-card-foot mono'
 
   const status = document.createElement('span')
-  if (entry.file.complete) {
+  if (entry.file.declined) {
+    status.textContent = entry.file.declineReason || 'Transfer declined'
+  } else if (entry.file.awaitingConsent) {
+    const shaHint = entry.file.sha256 ? ` · sha256:${entry.file.sha256.slice(0, 10)}` : ''
+    status.textContent = `Incoming file${shaHint} — accept to receive`
+  } else if (entry.file.complete) {
     const shaSuffix = entry.file.sha256 ? ` · sha256:${entry.file.sha256.slice(0, 10)}` : ''
     status.textContent = entry.file.direction === 'tx'
-      ? `Sent P2P · 16 KiB SCTP${shaSuffix}`
-      : `Received P2P · 16 KiB SCTP${shaSuffix}`
+      ? `Sent P2P${shaSuffix}`
+      : `Received P2P${shaSuffix}`
+  } else if (entry.file.awaitingAccept) {
+    status.textContent = 'Waiting for recipient to accept…'
   } else {
     status.textContent = `${entry.file.direction === 'tx' ? 'Sending' : 'Receiving'} ${pct}%`
   }
   foot.appendChild(status)
 
-  if (entry.file.complete && entry.file.objectUrl) {
+  if (entry.file.awaitingConsent && !entry.file.declined && !entry.file.complete) {
+    const actions = document.createElement('div')
+    actions.className = 'file-offer-actions'
+
+    const acceptBtn = document.createElement('button')
+    acceptBtn.type = 'button'
+    acceptBtn.className = 'btn-primary btn-sm'
+    acceptBtn.textContent = 'Accept'
+    acceptBtn.addEventListener('click', async () => {
+      acceptBtn.disabled = true
+      declineBtn.disabled = true
+      const ok = await state.mesh.acceptFileTransfer(entry.file.transferId)
+      if (ok) {
+        entry.file.awaitingConsent = false
+        actions.remove()
+        status.textContent = 'Accepted · starting P2P transfer…'
+      } else {
+        entry.file.awaitingConsent = false
+        entry.file.declined = true
+        entry.file.declineReason = 'Sender disconnected before transfer started'
+        actions.remove()
+        status.textContent = entry.file.declineReason
+      }
+    })
+
+    const declineBtn = document.createElement('button')
+    declineBtn.type = 'button'
+    declineBtn.className = 'btn-ghost btn-sm'
+    declineBtn.textContent = 'Decline'
+    declineBtn.addEventListener('click', async () => {
+      acceptBtn.disabled = true
+      declineBtn.disabled = true
+      await state.mesh.declineFileTransfer(entry.file.transferId)
+      entry.file.awaitingConsent = false
+      entry.file.declined = true
+      entry.file.declineReason = 'Declined'
+      actions.remove()
+      status.textContent = 'Declined'
+    })
+
+    actions.append(acceptBtn, declineBtn)
+    foot.appendChild(actions)
+  } else if (entry.file.complete && entry.file.objectUrl) {
     const link = document.createElement('a')
     link.className = 'file-download-link'
     link.href = entry.file.objectUrl
@@ -494,9 +836,12 @@ function buildFileCard (entry) {
 function buildMessageNode (entry) {
   const row = document.createElement('article')
   row.className = 'msg-row'
+  if (entry.id) {
+    row.dataset.msgId = entry.id
+  }
   if (entry.kind === 'me') row.classList.add('is-action')
   if (entry.kind === 'dm') row.classList.add('is-dm')
-  if (entry.kind === 'system' || entry.kind === 'whois') row.classList.add('is-system')
+  if (entry.kind === 'system' || entry.kind === 'whois' || entry.kind === 'help') row.classList.add('is-system')
   if (entry.kind === 'alert') row.classList.add('is-alert')
 
   const timeEl = document.createElement('time')
@@ -506,11 +851,13 @@ function buildMessageNode (entry) {
   const contentEl = document.createElement('div')
   contentEl.className = 'msg-content'
 
+  const isInteractiveMsg = entry.kind === 'msg' || entry.kind === 'me' || entry.kind === 'dm'
+
   if (entry.kind === 'msg' || entry.kind === 'dm' || entry.kind === 'file') {
     const header = document.createElement('div')
     header.className = 'msg-header'
 
-    if (entry.kind === 'dm') {
+    if (entry.kind === 'dm' && !isDmRoom(state.activeRoom)) {
       const dmBadge = document.createElement('span')
       dmBadge.className = 'dm-badge mono'
       dmBadge.textContent = entry.isSelf && entry.targetHandle ? `DM -> ${entry.targetHandle}` : 'DM'
@@ -532,21 +879,51 @@ function buildMessageNode (entry) {
 
     header.append(author, badge, sig)
 
+    const ackCount = entry.id ? (state.ackCountByMsgId.get(entry.id) || entry.ackCount || 0) : 0
     if (entry.backfilled) {
       const syncEl = document.createElement('span')
       syncEl.className = 'gossip-badge mono'
-      syncEl.textContent = entry.fromCache ? '· cached' : '· P2P gossip'
+      syncEl.textContent = entry.fromCache ? '· cached' : '· synced'
       header.appendChild(syncEl)
-    } else if (entry.isSelf && typeof entry.delivered === 'number') {
+      if (entry.isSelf && ackCount > 0) {
+        const del = document.createElement('span')
+        del.className = 'msg-delivery mono is-acked'
+        del.textContent = formatDeliveryLabel(1, ackCount)
+        header.appendChild(del)
+      }
+    } else if (entry.isSelf && (typeof entry.delivered === 'number' || ackCount > 0)) {
       const del = document.createElement('span')
-      del.className = 'msg-delivery mono'
-      del.textContent = entry.delivered === 0
-        ? '· local only (0 peers)'
-        : `· ${entry.delivered} peer${entry.delivered === 1 ? '' : 's'}`
+      del.className = `msg-delivery mono${ackCount > 0 ? ' is-acked' : ''}`
+      del.textContent = formatDeliveryLabel(entry.delivered, ackCount)
       header.appendChild(del)
     }
 
     contentEl.appendChild(header)
+  }
+
+  const replyMeta = entry.meta?.replyTo
+  if (isInteractiveMsg && replyMeta && typeof replyMeta.id === 'string') {
+    const replyQuote = document.createElement('button')
+    replyQuote.type = 'button'
+    replyQuote.className = 'msg-reply-quote'
+    const rPrefix = document.createElement('span')
+    rPrefix.className = 'msg-reply-author mono'
+    rPrefix.textContent = `↪ ${replyMeta.author || 'message'}`
+    const rSnippet = document.createElement('span')
+    rSnippet.className = 'msg-reply-snippet'
+    rSnippet.textContent = replyMeta.body || ''
+    replyQuote.append(rPrefix, rSnippet)
+    replyQuote.addEventListener('click', () => {
+      for (const targetRow of els.messageStream.querySelectorAll('article.msg-row[data-msg-id]')) {
+        if (targetRow.dataset.msgId === replyMeta.id) {
+          targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          targetRow.classList.add('is-highlighted')
+          setTimeout(() => targetRow.classList.remove('is-highlighted'), 1200)
+          break
+        }
+      }
+    })
+    contentEl.appendChild(replyQuote)
   }
 
   if (entry.kind === 'file') {
@@ -556,6 +933,8 @@ function buildMessageNode (entry) {
     title.className = 'msg-body mono'
     title.textContent = `WHOIS ${formatHandle(entry.whois.ghUser, entry.whois.nick, entry.whois.fingerprint)}`
     contentEl.append(title, buildWhoisTable(entry.whois))
+  } else if (entry.kind === 'help') {
+    contentEl.appendChild(buildHelpGuideNode())
   } else {
     const body = document.createElement('div')
     body.className = 'msg-body'
@@ -573,7 +952,41 @@ function buildMessageNode (entry) {
     contentEl.appendChild(body)
   }
 
-  row.append(timeEl, contentEl)
+  if (isInteractiveMsg && entry.id) {
+    const reactionsBox = document.createElement('div')
+    reactionsBox.className = 'msg-reactions'
+    renderReactionsIntoContainer(reactionsBox, entry.id, state.activeRoom)
+    contentEl.appendChild(reactionsBox)
+
+    const actionsBar = document.createElement('div')
+    actionsBar.className = 'msg-actions'
+
+    const replyBtn = document.createElement('button')
+    replyBtn.type = 'button'
+    replyBtn.className = 'msg-action-btn mono'
+    replyBtn.textContent = 'Reply'
+    replyBtn.addEventListener('click', () => {
+      setReplyTarget(entry)
+    })
+    actionsBar.appendChild(replyBtn)
+
+    for (const emoji of ALLOWED_REACTION_EMOJIS) {
+      const emojiBtn = document.createElement('button')
+      emojiBtn.type = 'button'
+      emojiBtn.className = 'msg-action-btn msg-emoji-btn'
+      emojiBtn.textContent = emoji
+      emojiBtn.setAttribute('aria-label', `React ${emoji}`)
+      emojiBtn.addEventListener('click', () => {
+        triggerMessageReaction(state.activeRoom, entry.id, emoji)
+      })
+      actionsBar.appendChild(emojiBtn)
+    }
+
+    row.appendChild(actionsBar)
+  }
+
+  row.insertBefore(contentEl, row.firstChild)
+  row.insertBefore(timeEl, contentEl)
   return row
 }
 
@@ -597,6 +1010,7 @@ function renderChannelList () {
     byRoom.set(def, { room: def, count: 0, joined: mesh.joinedRooms.has(def) })
   }
   for (const item of mesh.availableRooms) {
+    if (isDmRoom(item.room)) continue
     byRoom.set(item.room, {
       room: item.room,
       count: item.count,
@@ -604,6 +1018,7 @@ function renderChannelList () {
     })
   }
   for (const joined of mesh.joinedRooms) {
+    if (isDmRoom(joined)) continue
     if (!byRoom.has(joined)) {
       const peers = mesh.roomPeers.get(joined)?.size || 0
       byRoom.set(joined, { room: joined, count: peers, joined: true })
@@ -628,11 +1043,21 @@ function renderChannelList () {
     const li = document.createElement('li')
     const btn = document.createElement('button')
     btn.type = 'button'
-    btn.className = `channel-item-btn mono${item.room === state.activeRoom ? ' is-active' : ''}`
+    const isPriv = mesh.isPrivateRoom(item.room)
+    btn.className = `channel-item-btn mono${item.room === state.activeRoom ? ' is-active' : ''}${isPriv ? ' is-private' : ''}`
 
     const nameSpan = document.createElement('span')
     nameSpan.className = 'channel-name'
-    nameSpan.textContent = item.room
+    const privInfo = isPriv ? mesh.getPrivateRoomInfo(item.room) : null
+    if (isPriv && privInfo?.memberHandles?.length) {
+      const others = privInfo.memberHandles.filter((h) => h !== mesh.getLocalDisplayHandle())
+      nameSpan.textContent = others.length > 0
+        ? `${item.room} · ${others.join(', ')}`
+        : `${item.room} · private`
+      btn.title = `Private channel (${privInfo.memberHandles.join(', ')})`
+    } else {
+      nameSpan.textContent = item.room
+    }
 
     const metaSpan = document.createElement('span')
     metaSpan.className = 'channel-meta'
@@ -647,7 +1072,7 @@ function renderChannelList () {
 
     const countEl = document.createElement('span')
     countEl.className = 'muted-meta'
-    countEl.textContent = String(item.count)
+    countEl.textContent = isPriv ? `priv · ${item.count}` : String(item.count)
     metaSpan.appendChild(countEl)
 
     btn.append(nameSpan, metaSpan)
@@ -661,26 +1086,149 @@ function renderChannelList () {
   }
 }
 
+function renderDmList () {
+  if (!els.dmSection || !els.dmList || !state.mesh) return
+  const threads = [...state.dmThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  if (threads.length === 0) {
+    els.dmSection.hidden = true
+    els.dmCount.textContent = '0'
+    els.dmList.replaceChildren()
+    return
+  }
+
+  els.dmSection.hidden = false
+  els.dmCount.textContent = String(threads.length)
+  els.dmList.replaceChildren()
+
+  const liveSnapshots = state.mesh.getAllPeerSnapshots()
+
+  for (const thread of threads) {
+    const livePeer = liveSnapshots.find((p) =>
+      (thread.fingerprint && p.fingerprint.toLowerCase() === thread.fingerprint) ||
+      (thread.peerId && p.peerId === thread.peerId)
+    )
+    if (livePeer && livePeer.displayHandle !== thread.peerHandle) {
+      thread.peerHandle = livePeer.displayHandle
+    }
+    const isOnline = Boolean(livePeer && livePeer.sctpState === 'open' && livePeer.dtlsStatus === 'verified')
+
+    const li = document.createElement('li')
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `channel-item-btn mono${thread.dmRoom === state.activeRoom ? ' is-active' : ''}`
+
+    const nameSpan = document.createElement('span')
+    nameSpan.className = `channel-name${thread.peerHandle.startsWith('@') ? ' verified-text' : ''}`
+    nameSpan.textContent = thread.peerHandle
+
+    const metaSpan = document.createElement('span')
+    metaSpan.className = 'channel-meta'
+
+    const unread = state.unreadByRoom.get(thread.dmRoom) || 0
+    if (unread > 0) {
+      const unreadEl = document.createElement('span')
+      unreadEl.className = 'unread-count'
+      unreadEl.textContent = `+${unread}`
+      metaSpan.appendChild(unreadEl)
+    }
+
+    const statusEl = document.createElement('span')
+    statusEl.className = `muted-meta${isOnline ? ' dm-online' : ''}`
+    statusEl.textContent = isOnline ? 'live' : 'idle'
+    metaSpan.appendChild(statusEl)
+
+    btn.append(nameSpan, metaSpan)
+    btn.addEventListener('click', () => {
+      switchRoom(thread.dmRoom)
+      closeMobileSidebar()
+    })
+
+    li.appendChild(btn)
+    els.dmList.appendChild(li)
+  }
+}
+
+function openDmWithPeer (peer) {
+  if (!state.mesh || !peer) return
+  const dmRoom = buildDmRoomId(state.mesh.identity.fingerprint, peer.fingerprint)
+  ensureDmThread({
+    dmRoom,
+    fingerprint: peer.fingerprint,
+    peerHandle: peer.displayHandle,
+    peerId: peer.peerId,
+    bump: true
+  })
+  renderDmList()
+  switchRoom(dmRoom)
+}
+
+function updateTopbarRoomHeader () {
+  const mesh = state.mesh
+  if (!mesh) return
+  const room = state.activeRoom
+
+  if (isDmRoom(room)) {
+    const thread = state.dmThreads.get(room)
+    const label = thread?.peerHandle || room
+    const livePeer = mesh.getAllPeerSnapshots().find((p) =>
+      (thread?.fingerprint && p.fingerprint.toLowerCase() === thread.fingerprint) ||
+      (thread?.peerId && p.peerId === thread.peerId)
+    )
+    const isOnline = Boolean(livePeer && livePeer.sctpState === 'open' && livePeer.dtlsStatus === 'verified')
+    els.activeChannelTitle.textContent = label
+    els.activeChannelMeta.textContent = isOnline
+      ? 'Direct Message · Live P2P link'
+      : 'Direct Message · Peer offline'
+    if (els.channelInviteBtn) els.channelInviteBtn.hidden = true
+    els.composerInput.placeholder = `Message ${label} or /help`
+    return
+  }
+
+  const peers = mesh.getPeersInRoom(room)
+  const openCount = peers.filter((p) => p.sctpState === 'open').length
+  els.activeChannelTitle.textContent = room
+
+  if (mesh.isPrivateRoom(room)) {
+    const info = mesh.getPrivateRoomInfo(room)
+    const membersText = info?.memberHandles?.length
+      ? info.memberHandles.join(', ')
+      : 'invite-only'
+    els.activeChannelMeta.textContent = `Private · ${membersText} · ${openCount} live`
+    if (els.channelInviteBtn) {
+      els.channelInviteBtn.hidden = !info?.isCreator
+    }
+    els.composerInput.placeholder = `Message ${room} (private) or /help`
+  } else {
+    els.activeChannelMeta.textContent = `${peers.length} peer${peers.length === 1 ? '' : 's'} · ${openCount} SCTP open`
+    if (els.channelInviteBtn) {
+      els.channelInviteBtn.hidden = true
+    }
+    els.composerInput.placeholder = `Message ${room} or /help`
+  }
+}
+
 function renderPeerList () {
   const mesh = state.mesh
   if (!mesh) return
 
-  const peers = mesh.getPeersInRoom(state.activeRoom)
-  const openCount = peers.filter((p) => p.sctpState === 'open').length
+  const peers = isDmRoom(state.activeRoom)
+    ? mesh.getAllPeerSnapshots()
+    : mesh.getPeersInRoom(state.activeRoom)
 
   els.peerCountBadge.textContent = String(peers.length)
-  els.activeChannelTitle.textContent = state.activeRoom
-  els.activeChannelMeta.textContent = `${peers.length} peer${peers.length === 1 ? '' : 's'} · ${openCount} SCTP open`
+  updateTopbarRoomHeader()
 
   els.peerList.replaceChildren()
   els.peerEmpty.hidden = peers.length > 0
 
   for (const peer of peers) {
     const li = document.createElement('li')
+    li.className = 'peer-list-item'
+
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'peer-row'
-    btn.title = `Inspect ${peer.displayHandle} (/whois)`
+    btn.title = `Message ${peer.displayHandle} directly`
 
     const top = document.createElement('div')
     top.className = 'peer-row-top'
@@ -722,11 +1270,23 @@ function renderPeerList () {
     btn.append(top, bottom)
 
     btn.addEventListener('click', () => {
+      openDmWithPeer(peer)
+      closeMobileSidebar()
+    })
+
+    const infoBtn = document.createElement('button')
+    infoBtn.type = 'button'
+    infoBtn.className = 'peer-whois-btn mono'
+    infoBtn.title = `Inspect ${peer.displayHandle} connection details (/whois)`
+    infoBtn.setAttribute('aria-label', `Inspect ${peer.displayHandle}`)
+    infoBtn.textContent = 'Info'
+    infoBtn.addEventListener('click', (event) => {
+      event.stopPropagation()
       runWhois(peer.displayHandle)
       closeMobileSidebar()
     })
 
-    li.appendChild(btn)
+    li.append(btn, infoBtn)
     els.peerList.appendChild(li)
   }
 }
@@ -925,6 +1485,57 @@ function renderInspectorRelays () {
   }
 }
 
+function renderPrivacyControls () {
+  if (!state.mesh || !els.iceRelayStatus || !els.iceRelayToggleBtn) return
+  const policy = state.mesh.getIceTransportPolicy()
+  const isRelayOnly = policy === 'relay'
+  const hasTurn = state.mesh.hasTurnRelayConfigured()
+  if (isRelayOnly) {
+    els.iceRelayStatus.textContent = hasTurn
+      ? 'TURN relay only (IP hidden)'
+      : 'TURN relay only (awaiting TURN server)'
+  } else {
+    els.iceRelayStatus.textContent = 'Direct P2P + TURN fallback'
+  }
+  els.iceRelayToggleBtn.textContent = isRelayOnly ? 'IP Hidden ✓' : 'Hide IP (TURN)'
+  els.iceRelayToggleBtn.setAttribute('aria-pressed', String(isRelayOnly))
+  els.iceRelayToggleBtn.classList.toggle('is-active-verified', isRelayOnly)
+}
+
+function renderBlockedPeersModal () {
+  if (!state.mesh || !els.blockedPeersField || !els.blockedPeersList) return
+  const blocked = state.mesh.getBlockedPeers()
+  els.blockedPeersList.replaceChildren()
+  if (blocked.length === 0) {
+    els.blockedPeersField.hidden = true
+    return
+  }
+  els.blockedPeersField.hidden = false
+  for (const item of blocked) {
+    const li = document.createElement('li')
+    li.className = 'blocked-peer-item'
+
+    const label = document.createElement('span')
+    label.className = 'blocked-peer-handle'
+    label.textContent = item.handle || item.fingerprint || item.key
+
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'btn-ghost btn-sm'
+    btn.textContent = 'Unblock'
+    btn.addEventListener('click', () => {
+      const target = item.handle || item.fingerprint || item.key
+      if (state.mesh.unblockPeer(target)) {
+        renderBlockedPeersModal()
+        pushSystemNotice(state.activeRoom, `Unblocked ${target}.`)
+      }
+    })
+
+    li.append(label, btn)
+    els.blockedPeersList.appendChild(li)
+  }
+}
+
 function renderIdentity () {
   const { identity, delegation, localPeerId, signaling } = state.mesh
   const isVerified = Boolean(delegation && delegation.ghUser)
@@ -937,7 +1548,7 @@ function renderIdentity () {
   els.claimOpenBtn.textContent = isVerified ? 'Re-claim' : 'Claim @gh'
 
   els.nickInput.value = identity.nick
-  els.modalKeyAlg.textContent = `${identity.alg} (WebCrypto) + BIP-340 Schnorr`
+  els.modalKeyAlg.textContent = `${identity.alg} (WebCrypto non-extractable) + BIP-340 Schnorr`
   els.modalFullFp.textContent = identity.fullFingerprint
   const shortNostr = signaling?.pubkey ? `${signaling.pubkey.slice(0, 12)}…${signaling.pubkey.slice(-8)}` : 'n/a'
   els.modalPeerId.textContent = `${localPeerId} · nostr:${shortNostr}`
@@ -949,6 +1560,64 @@ function renderIdentity () {
   } else {
     els.modalClaimField.hidden = true
   }
+
+  renderPrivacyControls()
+  renderBlockedPeersModal()
+}
+
+function openInviteModal () {
+  if (!state.mesh || !els.inviteModal) return
+  const room = state.activeRoom
+  if (!state.mesh.isPrivateRoom(room)) {
+    pushSystemNotice(room, 'Create a private group channel first with /channel @user1 @user2.', true)
+    return
+  }
+  const info = state.mesh.getPrivateRoomInfo(room)
+  if (!info?.isCreator) {
+    pushSystemNotice(room, 'Only the creator of this private channel can invite additional members.', true)
+    return
+  }
+
+  els.inviteInput.value = ''
+  els.inviteStatus.textContent = `Adding members to ${room} (${info.memberHandles.join(', ')})`
+  els.invitePeerSuggestions.replaceChildren()
+
+  const existingHandles = new Set(info.memberHandles.map((h) => h.toLowerCase()))
+  const candidates = new Map()
+  for (const peer of state.mesh.getAllPeerSnapshots()) {
+    if (!existingHandles.has(peer.displayHandle.toLowerCase())) {
+      candidates.set(peer.displayHandle, peer.displayHandle)
+    }
+  }
+  for (const members of state.mesh.roomPeers.values()) {
+    for (const [peerId, meta] of members.entries()) {
+      if (peerId === state.mesh.localPeerId) continue
+      const handle = meta.claim?.ghUser ? `@${meta.claim.ghUser}` : `~${meta.nick}#${meta.fingerprint}`
+      if (!existingHandles.has(handle.toLowerCase())) {
+        candidates.set(handle, handle)
+      }
+    }
+  }
+
+  for (const handle of candidates.values()) {
+    const chipBtn = document.createElement('button')
+    chipBtn.type = 'button'
+    chipBtn.className = 'btn-ghost btn-sm mono'
+    chipBtn.textContent = `+ ${handle}`
+    chipBtn.addEventListener('click', () => {
+      const current = els.inviteInput.value.trim()
+      const tokens = current ? current.split(/\s+/) : []
+      if (!tokens.includes(handle)) {
+        tokens.push(handle)
+        els.inviteInput.value = tokens.join(' ')
+      }
+      els.inviteInput.focus()
+    })
+    els.invitePeerSuggestions.appendChild(chipBtn)
+  }
+
+  els.inviteModal.hidden = false
+  els.inviteInput.focus()
 }
 
 function updateClaimCommand (rawUsername) {
@@ -1009,12 +1678,34 @@ async function hydrateRoomFromCache (room) {
   state.loadedCacheRooms.add(room)
   try {
     const cached = await state.mesh.loadCachedRoomHistory(room)
+    let reactionsUpdated = false
     for (const item of cached) {
+      if (item.ackCount > 0) {
+        state.ackCountByMsgId.set(item.id, item.ackCount)
+      }
+      if (item.kind === 'react') {
+        const targetId = item.meta?.targetId
+        const emoji = typeof item.body === 'string' ? item.body.trim() : ''
+        if (targetId && ALLOWED_REACTION_EMOJIS.includes(emoji)) {
+          recordReaction({
+            targetId,
+            emoji,
+            actorKey: item.pubkey || item.fingerprint || item.from,
+            handle: formatHandle(item.ghUser, item.nick, item.fingerprint),
+            isSelf: Boolean(item.isSelf)
+          })
+          reactionsUpdated = true
+        }
+        continue
+      }
       insertRoomEntrySorted(room, {
         ...item,
         backfilled: true,
         fromCache: true
       })
+    }
+    if (reactionsUpdated && room === state.activeRoom) {
+      renderActiveStream()
     }
   } catch {
     // Ignore IndexedDB unavailability
@@ -1028,32 +1719,59 @@ function switchRoom (rawRoom) {
     return
   }
 
-  const isNewJoin = !state.mesh.joinedRooms.has(room)
-  if (isNewJoin) {
-    state.mesh.joinRoom(room)
+  if (isDmRoom(room)) {
+    ensureDmThread({ dmRoom: room })
+  } else {
+    const isNewJoin = !state.mesh.joinedRooms.has(room)
+    if (isNewJoin) {
+      try {
+        state.mesh.joinRoom(room)
+      } catch (err) {
+        pushSystemNotice(state.activeRoom, `${err.message}. Ask the creator to /invite you first.`, true)
+        return
+      }
+    }
   }
 
+  clearReplyTarget()
   state.activeRoom = room
   state.unreadByRoom.set(room, 0)
-  els.composerInput.placeholder = `Message ${room} or /help`
+  updateTopbarRoomHeader()
   resizeComposer()
 
-  if (window.location.hash !== room) {
+  if (!isDmRoom(room) && window.location.hash !== room) {
     window.history.replaceState(null, '', room)
   }
 
   const history = ensureRoomHistory(room)
   if (history.length === 0) {
-    pushSystemNotice(
-      room,
-      `Joined ${room}. Signaling runs over encrypted NIP-01 Nostr events (kind:24242); chat, gossip history & files flow directly over DTLS-bound WebRTC DataChannels.`
-    )
+    if (isDmRoom(room)) {
+      const thread = state.dmThreads.get(room)
+      pushSystemNotice(
+        room,
+        `Direct chat with ${thread?.peerHandle || 'peer'}. Messages and files here are sent straight between the two of you.`
+      )
+    } else if (state.mesh.isPrivateRoom(room)) {
+      const info = state.mesh.getPrivateRoomInfo(room)
+      const members = info?.memberHandles?.length ? info.memberHandles.join(', ') : 'invited members'
+      const inviteTip = info?.isCreator ? ' Click + Invite or type /invite @user anytime to add more people.' : ''
+      pushSystemNotice(
+        room,
+        `Private channel ${room} (${members}). Only invited members can connect or sync messages here.${inviteTip}`
+      )
+    } else {
+      pushSystemNotice(
+        room,
+        `Welcome to ${room}. Messages and files go directly peer-to-peer—click anyone in Direct Peers to message them privately, or type /help for everyday commands.`
+      )
+    }
   }
 
   hydrateRoomFromCache(room)
   closeMobileSidebar()
 
   renderChannelList()
+  renderDmList()
   renderPeerList()
   renderActiveStream()
   renderTypingBar()
@@ -1173,7 +1891,7 @@ function maybeNotifyBackgroundEvent ({ title, body, room }) {
       })
       n.addEventListener('click', () => {
         window.focus()
-        if (room && state.mesh?.joinedRooms.has(room)) {
+        if (room && (isDmRoom(room) || state.mesh?.joinedRooms.has(room))) {
           switchRoom(room)
         }
         n.close()
@@ -1286,35 +2004,182 @@ async function handleSlashCommand (raw) {
 
     case '/dm':
     case '/msg': {
+      if (!arg) {
+        pushSystemNotice(state.activeRoom, 'Usage: /dm <@user|~nick#xxxx> [message] — or click anyone under Direct Peers.', true)
+        return
+      }
       const spaceIdx = arg.search(/\s/)
       if (spaceIdx === -1) {
-        pushSystemNotice(state.activeRoom, 'Usage: /dm <@gh_user|~nick#xxxx> <message>', true)
+        const targetQuery = arg.trim()
+        const needle = targetQuery.toLowerCase().replace(/^[@~]/, '')
+        const peers = state.mesh.getPeersInRoom(state.activeRoom)
+        const allPeers = peers.length > 0 ? peers : state.mesh.getAllPeers()
+        const match = allPeers.find((p) => {
+          const gh = (p.ghUser || '').toLowerCase()
+          const nick = (p.nick || '').toLowerCase()
+          const fp = (p.fingerprint || '').toLowerCase()
+          const full = `${nick}#${fp}`
+          return (gh && gh === needle) || full === needle || fp === needle || nick === needle
+        })
+        if (!match) {
+          pushSystemNotice(state.activeRoom, `No online peer matched "${targetQuery}".`, true)
+          return
+        }
+        openDmWithPeer(match)
         return
       }
       const targetQuery = arg.slice(0, spaceIdx).trim()
       const dmBody = arg.slice(spaceIdx + 1).trim()
       if (!targetQuery || !dmBody) {
-        pushSystemNotice(state.activeRoom, 'Usage: /dm <@gh_user|~nick#xxxx> <message>', true)
+        pushSystemNotice(state.activeRoom, 'Usage: /dm <@user|~nick#xxxx> [message]', true)
         return
       }
-      const res = await state.mesh.sendDirectMessage(state.activeRoom, targetQuery, dmBody)
+      const replyTo = state.replyTarget
+      clearReplyTarget()
+      const res = await state.mesh.sendDirectMessage(state.activeRoom, targetQuery, dmBody, { replyTo })
       if (!res.targetHandle) {
-        pushSystemNotice(state.activeRoom, `DM failed: no connected peer matched "${targetQuery}".`, true)
+        pushSystemNotice(state.activeRoom, `Direct message could not be sent: "${targetQuery}" is not currently connected.`, true)
         return
       }
-      appendRoomEntry(state.activeRoom, {
+      const dmRoom = res.dmRoom || buildDmRoomId(state.mesh.identity.fingerprint, res.targetFingerprint)
+      ensureDmThread({
+        dmRoom,
+        fingerprint: res.targetFingerprint,
+        peerHandle: res.targetHandle,
+        bump: true
+      })
+      renderDmList()
+      await hydrateRoomFromCache(dmRoom)
+      appendRoomEntry(dmRoom, {
         id: res.envelope.id,
         kind: 'dm',
         ts: res.envelope.ts,
         nick: res.envelope.nick,
         fingerprint: res.envelope.fingerprint,
+        pubkey: res.envelope.pubkey,
         ghUser: res.ghUser,
         targetHandle: res.targetHandle,
         body: dmBody,
+        meta: res.envelope.meta || null,
         verified: true,
         isSelf: true,
         delivered: res.delivered
       })
+      switchRoom(dmRoom)
+      break
+    }
+
+    case '/channel':
+    case '/group': {
+      const targets = arg.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+      try {
+        const res = await state.mesh.createPrivateChannel(targets)
+        switchRoom(res.room)
+        const invitedList = res.invited.length > 0 ? ` Invited: ${res.invited.join(', ')}.` : ''
+        const unresolvedNote = res.unresolved.length > 0
+          ? ` Not currently online (${res.unresolved.join(', ')}) — click "+ Invite" or use /invite once they are online in a shared room.`
+          : ''
+        pushSystemNotice(
+          res.room,
+          `Created invite-only private group ${res.room}.${invitedList}${unresolvedNote} Anyone not on the invite list is automatically ignored.`
+        )
+      } catch (err) {
+        pushSystemNotice(state.activeRoom, `Could not create private group: ${err.message}`, true)
+      }
+      break
+    }
+
+    case '/invite': {
+      if (!state.mesh.isPrivateRoom(state.activeRoom)) {
+        pushSystemNotice(
+          state.activeRoom,
+          'This channel is public — share its URL to invite anyone, or use /channel @user1 @user2 to create an invite-only private group.',
+          true
+        )
+        return
+      }
+      const targets = arg.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+      if (targets.length === 0) {
+        openInviteModal()
+        return
+      }
+      try {
+        const res = await state.mesh.inviteToPrivateChannel(state.activeRoom, targets)
+        renderChannelList()
+        updateTopbarRoomHeader()
+        const partsMsg = []
+        if (res.added.length > 0) {
+          partsMsg.push(`Added ${res.added.join(', ')} to ${state.activeRoom}.`)
+        } else {
+          partsMsg.push('Those members are already on the invite list.')
+        }
+        if (res.unresolved.length > 0) {
+          partsMsg.push(`Could not find online peer for: ${res.unresolved.join(', ')}.`)
+        }
+        pushSystemNotice(state.activeRoom, partsMsg.join(' '), res.added.length === 0 && res.unresolved.length > 0)
+      } catch (err) {
+        pushSystemNotice(state.activeRoom, `Invite error: ${err.message}`, true)
+      }
+      break
+    }
+
+    case '/block': {
+      if (!arg) {
+        pushSystemNotice(state.activeRoom, 'Usage: /block <@user|~nick#xxxx>', true)
+        return
+      }
+      try {
+        const entry = state.mesh.blockPeer(arg)
+        pushSystemNotice(state.activeRoom, `Blocked ${entry.handle}. Messages and file transfers from them are now hidden. Use /unblock ${entry.handle} to undo.`)
+      } catch (err) {
+        pushSystemNotice(state.activeRoom, err.message, true)
+      }
+      break
+    }
+
+    case '/unblock': {
+      if (!arg) {
+        pushSystemNotice(state.activeRoom, 'Usage: /unblock <@user|~nick#xxxx>', true)
+        return
+      }
+      const removed = state.mesh.unblockPeer(arg)
+      if (removed) {
+        pushSystemNotice(state.activeRoom, `Unblocked ${arg}.`)
+      } else {
+        pushSystemNotice(state.activeRoom, `No blocked user matched "${arg}". Run /blocked to review your block list.`, true)
+      }
+      break
+    }
+
+    case '/blocked': {
+      const list = state.mesh.getBlockedPeers()
+      if (list.length === 0) {
+        pushSystemNotice(state.activeRoom, 'You have no blocked users.')
+      } else {
+        pushSystemNotice(
+          state.activeRoom,
+          `Blocked users (${list.length}): ${list.map((item) => item.handle).join(', ')}`
+        )
+      }
+      break
+    }
+
+    case '/privacy': {
+      const modeArg = arg.toLowerCase()
+      const current = state.mesh.getIceTransportPolicy()
+      let next = current === 'relay' ? 'all' : 'relay'
+      if (modeArg === 'on' || modeArg === 'relay') next = 'relay'
+      if (modeArg === 'off' || modeArg === 'all' || modeArg === 'direct') next = 'all'
+      state.mesh.setIceTransportPolicy(next)
+      renderPrivacyControls()
+      if (next === 'relay') {
+        const turnWarn = state.mesh.hasTurnRelayConfigured()
+          ? 'All peer connections now route through TURN relays so peers do not see your home IP address.'
+          : 'TURN relay mode enabled, though no TURN server is currently reachable — peer connections may wait until TURN credentials refresh.'
+        pushSystemNotice(state.activeRoom, `Hide IP (TURN relay) ON. ${turnWarn}`)
+      } else {
+        pushSystemNotice(state.activeRoom, 'Hide IP (TURN relay) OFF. Direct peer-to-peer connections enabled for lowest latency.')
+      }
       break
     }
 
@@ -1342,8 +2207,19 @@ async function handleSlashCommand (raw) {
 
     case '/part':
     case '/leave': {
+      if (isDmRoom(state.activeRoom)) {
+        const closingDm = state.activeRoom
+        state.dmThreads.delete(closingDm)
+        persistDmThreads()
+        state.unreadByRoom.delete(closingDm)
+        renderDmList()
+        const nextRoom = [...state.mesh.joinedRooms][0] || '#lobby'
+        switchRoom(nextRoom)
+        pushSystemNotice(nextRoom, 'Closed direct message conversation.')
+        return
+      }
       if (state.mesh.joinedRooms.size <= 1) {
-        pushSystemNotice(state.activeRoom, 'Cannot leave your only joined channel.', true)
+        pushSystemNotice(state.activeRoom, 'Cannot leave your only open channel.', true)
         return
       }
       const leaving = state.activeRoom
@@ -1364,15 +2240,24 @@ async function handleSlashCommand (raw) {
         pushSystemNotice(state.activeRoom, 'Usage: /me <action>', true)
         return
       }
-      const { envelope, ghUser, delivered } = await state.mesh.sendRoomMessage(state.activeRoom, arg, 'me')
+      const replyTo = state.replyTarget
+      clearReplyTarget()
+      const { envelope, ghUser, delivered } = await state.mesh.sendRoomMessage(
+        state.activeRoom,
+        arg,
+        'me',
+        { replyTo }
+      )
       appendRoomEntry(state.activeRoom, {
         id: envelope.id,
         kind: 'me',
         ts: envelope.ts,
         nick: envelope.nick,
         fingerprint: envelope.fingerprint,
+        pubkey: envelope.pubkey,
         ghUser,
         body: arg,
+        meta: envelope.meta || null,
         verified: true,
         isSelf: true,
         delivered
@@ -1386,7 +2271,10 @@ async function handleSlashCommand (raw) {
       state.entryIdsByRoom.set(state.activeRoom, new Set())
       await state.mesh.clearCachedRoomHistory(state.activeRoom)
       renderActiveStream()
-      pushSystemNotice(state.activeRoom, `Cleared local stream and IndexedDB gossip ring-buffer for ${state.activeRoom}.`)
+      const roomLabel = isDmRoom(state.activeRoom)
+        ? (state.dmThreads.get(state.activeRoom)?.peerHandle || 'this direct chat')
+        : state.activeRoom
+      pushSystemNotice(state.activeRoom, `Cleared local message history for ${roomLabel}.`)
       break
     }
 
@@ -1409,6 +2297,7 @@ async function handleSlashCommand (raw) {
         ts: envelope.ts,
         nick: envelope.nick,
         fingerprint: envelope.fingerprint,
+        pubkey: envelope.pubkey,
         ghUser,
         body: botBody,
         verified: true,
@@ -1419,15 +2308,17 @@ async function handleSlashCommand (raw) {
     }
 
     case '/help': {
-      pushSystemNotice(
-        state.activeRoom,
-        'Commands: /gg <cmd> (@gg-done bot) · /claim <github_username> · /unclaim · /dm <peer> <msg> · /notify · /nick <name> · /join <#room> · /part · /me <action> · /whois [peer] · /clear · Markdown ```code``` blocks and drag-and-drop P2P file transfers are supported.'
-      )
+      appendRoomEntry(state.activeRoom, {
+        id: `help-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        kind: 'help',
+        ts: Date.now(),
+        body: ''
+      })
       break
     }
 
     default: {
-      pushSystemNotice(state.activeRoom, `Unknown command "${cmd}". Run /help for available commands.`, true)
+      pushSystemNotice(state.activeRoom, `Unknown command "${cmd}". Type /help to see friendly tips and commands.`, true)
       break
     }
   }
@@ -1447,22 +2338,37 @@ async function handleSendMessage () {
     return
   }
 
-  const { envelope, ghUser, delivered } = await state.mesh.sendRoomMessage(
+  const replyTo = state.replyTarget
+  clearReplyTarget()
+
+  const res = await state.mesh.sendRoomMessage(
     state.activeRoom,
     raw.replace(/\s+$/, ''),
-    'msg'
+    'msg',
+    { replyTo }
   )
+  if (isDmRoom(state.activeRoom)) {
+    ensureDmThread({
+      dmRoom: state.activeRoom,
+      peerHandle: res.targetHandle || null,
+      bump: true
+    })
+    renderDmList()
+  }
   appendRoomEntry(state.activeRoom, {
-    id: envelope.id,
-    kind: 'msg',
-    ts: envelope.ts,
-    nick: envelope.nick,
-    fingerprint: envelope.fingerprint,
-    ghUser,
-    body: envelope.body,
+    id: res.envelope.id,
+    kind: isDmRoom(state.activeRoom) ? 'dm' : 'msg',
+    ts: res.envelope.ts,
+    nick: res.envelope.nick,
+    fingerprint: res.envelope.fingerprint,
+    pubkey: res.envelope.pubkey,
+    ghUser: res.ghUser,
+    targetHandle: res.targetHandle || null,
+    body: res.envelope.body,
+    meta: res.envelope.meta || null,
     verified: true,
     isSelf: true,
-    delivered
+    delivered: res.delivered
   })
 }
 
@@ -1471,7 +2377,7 @@ async function handleFileUpload (file) {
   try {
     const res = await state.mesh.sendFileToRoom(state.activeRoom, file)
     if (res.deliveredPeers === 0) {
-      pushSystemNotice(state.activeRoom, `File "${file.name}" queued locally (0 open SCTP peers in ${state.activeRoom}).`, true)
+      pushSystemNotice(state.activeRoom, `File "${file.name}" could not be sent because nobody else is directly connected right now.`, true)
     }
   } catch (err) {
     pushSystemNotice(state.activeRoom, `File transfer error: ${err.message}`, true)
@@ -1629,8 +2535,52 @@ function bindMeshEvents (mesh) {
 
   mesh.addEventListener('peers-changed', () => {
     renderChannelList()
+    renderDmList()
     renderPeerList()
     renderInspectorPeers()
+    updateTopbarRoomHeader()
+  })
+
+  mesh.addEventListener('blocked-peers-changed', () => {
+    renderBlockedPeersModal()
+    renderPeerList()
+    renderDmList()
+    renderInspectorPeers()
+  })
+
+  mesh.addEventListener('ice-policy-changed', () => {
+    renderPrivacyControls()
+  })
+
+  mesh.addEventListener('private-channel-invited', ({ detail }) => {
+    hydrateRoomFromCache(detail.room).then(() => {
+      const members = Array.isArray(detail.memberHandles) && detail.memberHandles.length > 0
+        ? ` (${detail.memberHandles.join(', ')})`
+        : ''
+      pushSystemNotice(
+        detail.room,
+        `${detail.inviterHandle} invited you to private group ${detail.room}${members}.`
+      )
+      if (state.activeRoom !== detail.room) {
+        pushSystemNotice(
+          state.activeRoom,
+          `${detail.inviterHandle} invited you to private group ${detail.room} — click it under Channels to join the conversation.`
+        )
+      }
+      renderChannelList()
+      maybeNotifyBackgroundEvent({
+        title: `Private channel invite from ${detail.inviterHandle}`,
+        body: `Invited to ${detail.room}`,
+        room: detail.room
+      })
+    }).catch(() => {})
+  })
+
+  mesh.addEventListener('private-room-updated', ({ detail }) => {
+    renderChannelList()
+    if (detail.room === state.activeRoom) {
+      updateTopbarRoomHeader()
+    }
   })
 
   mesh.addEventListener('room-presence', ({ detail }) => {
@@ -1642,10 +2592,12 @@ function bindMeshEvents (mesh) {
   })
 
   mesh.addEventListener('peer-nick', ({ detail }) => {
+    renderDmList()
     pushSystemNotice(state.activeRoom, `~${detail.prevNick}#${detail.fingerprint} is now known as ~${detail.nextNick}#${detail.fingerprint}.`)
   })
 
   mesh.addEventListener('peer-claimed', ({ detail }) => {
+    renderDmList()
     pushSystemNotice(
       state.activeRoom,
       `~${detail.nick}#${detail.fingerprint} verified GitHub SSH identity -> @${detail.ghUser} (${detail.sshKeyFingerprint}).`
@@ -1675,8 +2627,10 @@ function bindMeshEvents (mesh) {
       ts: detail.ts,
       nick: detail.nick,
       fingerprint: detail.fingerprint,
+      pubkey: detail.pubkey || '',
       ghUser: detail.ghUser || null,
       body: detail.body,
+      meta: detail.meta || null,
       verified: detail.verified,
       isSelf: false
     })
@@ -1698,8 +2652,10 @@ function bindMeshEvents (mesh) {
       ts: detail.ts,
       nick: detail.nick,
       fingerprint: detail.fingerprint,
+      pubkey: detail.pubkey || '',
       ghUser: detail.ghUser || null,
       body: detail.body,
+      meta: detail.meta || null,
       verified: detail.verified,
       isSelf: Boolean(detail.isSelf),
       backfilled: true,
@@ -1708,26 +2664,54 @@ function bindMeshEvents (mesh) {
   })
 
   mesh.addEventListener('direct-message', ({ detail }) => {
-    const targetRoom = detail.room && mesh.joinedRooms.has(detail.room) ? detail.room : state.activeRoom
-    const inserted = appendRoomEntry(targetRoom, {
-      id: detail.id,
-      kind: 'dm',
-      ts: detail.ts,
-      nick: detail.nick,
+    const dmRoom = detail.dmRoom || buildDmRoomId(mesh.identity.fingerprint, detail.fingerprint)
+    const sender = formatHandle(detail.ghUser, detail.nick, detail.fingerprint)
+    ensureDmThread({
+      dmRoom,
       fingerprint: detail.fingerprint,
-      ghUser: detail.ghUser || null,
-      body: detail.body,
-      verified: detail.verified,
-      isSelf: false
+      peerHandle: sender,
+      peerId: detail.from || null,
+      bump: true
     })
-    if (inserted) {
-      const sender = formatHandle(detail.ghUser, detail.nick, detail.fingerprint)
-      maybeNotifyBackgroundEvent({
-        title: `Direct message from ${sender}`,
+    renderDmList()
+    hydrateRoomFromCache(dmRoom).then(() => {
+      const inserted = appendRoomEntry(dmRoom, {
+        id: detail.id,
+        kind: 'dm',
+        ts: detail.ts,
+        nick: detail.nick,
+        fingerprint: detail.fingerprint,
+        pubkey: detail.pubkey || '',
+        ghUser: detail.ghUser || null,
         body: detail.body,
-        room: targetRoom
+        meta: detail.meta || null,
+        verified: detail.verified,
+        isSelf: false
       })
-    }
+      if (inserted) {
+        maybeNotifyBackgroundEvent({
+          title: `Direct message from ${sender}`,
+          body: detail.body,
+          room: dmRoom
+        })
+      }
+    }).catch(() => {})
+  })
+
+  mesh.addEventListener('chat-reaction', ({ detail }) => {
+    recordReaction({
+      targetId: detail.targetId,
+      emoji: detail.emoji,
+      actorKey: detail.pubkey || detail.fingerprint || detail.from,
+      handle: formatHandle(detail.ghUser, detail.nick, detail.fingerprint),
+      isSelf: Boolean(detail.isSelf)
+    })
+    updateMessageReactionsDom(detail.targetId, detail.room)
+  })
+
+  mesh.addEventListener('message-ack', ({ detail }) => {
+    state.ackCountByMsgId.set(detail.id, detail.ackCount)
+    updateMessageAckDom(detail.id, detail.ackCount)
   })
 
   mesh.addEventListener('whois-result', ({ detail }) => {
@@ -1767,6 +2751,72 @@ function bindMeshEvents (mesh) {
     }
   })
 
+  mesh.addEventListener('file-offer', ({ detail }) => {
+    const targetRoom = detail.room && (isDmRoom(detail.room) || mesh.joinedRooms.has(detail.room))
+      ? detail.room
+      : state.activeRoom
+    if (isDmRoom(targetRoom)) {
+      const sender = formatHandle(detail.ghUser, detail.nick, detail.fingerprint)
+      ensureDmThread({
+        dmRoom: targetRoom,
+        fingerprint: detail.fingerprint,
+        peerHandle: sender,
+        peerId: detail.peerId || null,
+        bump: true
+      })
+      renderDmList()
+    }
+    const history = ensureRoomHistory(targetRoom)
+    let entry = history.find((item) => item.kind === 'file' && item.file.transferId === detail.transferId)
+    if (!entry) {
+      entry = {
+        id: `file-${detail.transferId}`,
+        kind: 'file',
+        ts: Date.now(),
+        nick: detail.nick,
+        fingerprint: detail.fingerprint,
+        ghUser: detail.ghUser || null,
+        verified: detail.verified,
+        isSelf: false,
+        file: {
+          transferId: detail.transferId,
+          direction: 'rx',
+          name: detail.name,
+          size: detail.size,
+          mime: detail.mime || 'application/octet-stream',
+          sha256: detail.sha256 || null,
+          transferred: 0,
+          awaitingConsent: true,
+          complete: false,
+          objectUrl: null
+        }
+      }
+      appendRoomEntry(targetRoom, entry)
+      const sender = formatHandle(detail.ghUser, detail.nick, detail.fingerprint)
+      maybeNotifyBackgroundEvent({
+        title: `${sender} wants to send a file`,
+        body: `${detail.name} (${formatBytes(detail.size)})`,
+        room: targetRoom
+      })
+    }
+  })
+
+  mesh.addEventListener('file-declined', ({ detail }) => {
+    for (const [room, history] of state.messagesByRoom.entries()) {
+      const entry = history.find((item) => item.kind === 'file' && item.file.transferId === detail.transferId)
+      if (!entry) continue
+      entry.file.declined = true
+      entry.file.awaitingConsent = false
+      entry.file.awaitingAccept = false
+      entry.file.declineReason = detail.direction === 'tx'
+        ? `Declined by ${detail.peerHandle || 'recipient'}`
+        : 'Transfer declined'
+      if (room === state.activeRoom) {
+        renderActiveStream()
+      }
+    }
+  })
+
   mesh.addEventListener('file-progress', ({ detail }) => {
     const room = detail.room || state.activeRoom
     const history = ensureRoomHistory(room)
@@ -1789,6 +2839,7 @@ function bindMeshEvents (mesh) {
           size: detail.size,
           mime: 'application/octet-stream',
           transferred: detail.transferred,
+          awaitingAccept: Boolean(detail.awaitingAccept),
           complete: false,
           objectUrl: null
         }
@@ -1796,11 +2847,17 @@ function bindMeshEvents (mesh) {
       appendRoomEntry(room, entry)
     } else {
       entry.file.transferred = detail.transferred
+      entry.file.awaitingConsent = false
+      entry.file.awaitingAccept = Boolean(detail.awaitingAccept)
       const cardRef = state.fileTransferCards.get(detail.transferId)
-      if (cardRef && detail.size > 0) {
-        const pct = Math.min(100, Math.round((detail.transferred / detail.size) * 100))
-        cardRef.fill.style.width = `${pct}%`
-        cardRef.status.textContent = `${detail.direction === 'tx' ? 'Sending' : 'Receiving'} ${pct}%`
+      if (cardRef) {
+        if (detail.awaitingAccept) {
+          cardRef.status.textContent = 'Waiting for recipient to accept...'
+        } else if (detail.size > 0) {
+          const pct = Math.min(100, Math.round((detail.transferred / detail.size) * 100))
+          cardRef.fill.style.width = `${pct}%`
+          cardRef.status.textContent = `${detail.direction === 'tx' ? 'Sending' : 'Receiving'} ${pct}%`
+        }
       }
     }
   })
@@ -1843,6 +2900,8 @@ function bindMeshEvents (mesh) {
       entry.file.transferred = detail.size
       entry.file.mime = detail.mime
       entry.file.sha256 = detail.sha256 || null
+      entry.file.awaitingConsent = false
+      entry.file.awaitingAccept = false
       entry.file.complete = true
       entry.file.objectUrl = objectUrl
       entry.verified = detail.verified
@@ -1906,6 +2965,10 @@ function bindDomEvents () {
       }
       syncVisualViewport()
     }, 120)
+  })
+
+  els.replyCancelBtn?.addEventListener('click', () => {
+    clearReplyTarget()
   })
 
   els.joinChannelForm.addEventListener('submit', (event) => {
@@ -2009,6 +3072,66 @@ function bindDomEvents () {
     }
   })
 
+  els.iceRelayToggleBtn?.addEventListener('click', () => {
+    const next = state.mesh.getIceTransportPolicy() === 'relay' ? 'all' : 'relay'
+    state.mesh.setIceTransportPolicy(next)
+    renderPrivacyControls()
+    pushSystemNotice(
+      state.activeRoom,
+      next === 'relay'
+        ? 'Hide IP (TURN relay) enabled — peer connections now route strictly via TURN.'
+        : 'Hide IP (TURN relay) disabled — direct peer-to-peer connections allowed.'
+    )
+  })
+
+  els.channelInviteBtn?.addEventListener('click', () => {
+    openInviteModal()
+  })
+
+  els.inviteModalClose?.addEventListener('click', () => {
+    els.inviteModal.hidden = true
+  })
+
+  els.inviteModal?.addEventListener('click', (event) => {
+    if (event.target === els.inviteModal) {
+      els.inviteModal.hidden = true
+    }
+  })
+
+  els.inviteForm?.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const raw = els.inviteInput.value.trim()
+    const targets = raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+    if (targets.length === 0) {
+      els.inviteStatus.className = 'claim-status mono is-error'
+      els.inviteStatus.textContent = 'Enter at least one @username or ~nick#xxxx.'
+      return
+    }
+    try {
+      const res = await state.mesh.inviteToPrivateChannel(state.activeRoom, targets)
+      els.inviteInput.value = ''
+      renderChannelList()
+      updateTopbarRoomHeader()
+      if (res.added.length > 0) {
+        els.inviteStatus.className = 'claim-status mono is-ok'
+        els.inviteStatus.textContent = `Invited ${res.added.join(', ')}`
+        pushSystemNotice(state.activeRoom, `Added ${res.added.join(', ')} to ${state.activeRoom}.`)
+        setTimeout(() => {
+          if (els.inviteModal) els.inviteModal.hidden = true
+        }, 550)
+      } else if (res.unresolved.length > 0) {
+        els.inviteStatus.className = 'claim-status mono is-error'
+        els.inviteStatus.textContent = `Not found online: ${res.unresolved.join(', ')}`
+      } else {
+        els.inviteStatus.className = 'claim-status mono'
+        els.inviteStatus.textContent = 'Already invited to this channel.'
+      }
+    } catch (err) {
+      els.inviteStatus.className = 'claim-status mono is-error'
+      els.inviteStatus.textContent = err.message
+    }
+  })
+
   els.themeToggleBtn.addEventListener('click', () => {
     const current = document.documentElement.dataset.theme || 'dark'
     applyTheme(current === 'dark' ? 'light' : 'dark')
@@ -2072,6 +3195,7 @@ function bindDomEvents () {
   els.identityEditBtn.addEventListener('click', () => {
     closeMobileSidebar()
     renderIdentity()
+    if (els.backupStatus) els.backupStatus.textContent = ''
     els.identityModal.hidden = false
     els.nickInput.focus()
   })
@@ -2121,6 +3245,69 @@ function bindDomEvents () {
     renderIdentity()
     els.identityModal.hidden = true
     pushSystemNotice(state.activeRoom, `Rotated ephemeral ${rotated.alg} keypair -> ~${rotated.nick}#${rotated.fingerprint}.`)
+  })
+
+  els.exportBackupBtn?.addEventListener('click', async () => {
+    const passphrase = els.backupPassphraseInput?.value || ''
+    if (passphrase.length < 8) {
+      els.backupStatus.className = 'claim-status mono is-error'
+      els.backupStatus.textContent = 'Enter a passphrase of at least 8 characters first.'
+      els.backupPassphraseInput?.focus()
+      return
+    }
+    try {
+      const payload = await exportEncryptedIdentityBackup(state.mesh.identity, passphrase)
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `chat-codin-gg-identity-${state.mesh.identity.fingerprint}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url) } catch {}
+      }, 1500)
+      els.backupStatus.className = 'claim-status mono is-ok'
+      els.backupStatus.textContent = `Exported encrypted backup (~${state.mesh.identity.nick}#${state.mesh.identity.fingerprint}).`
+    } catch (err) {
+      els.backupStatus.className = 'claim-status mono is-error'
+      els.backupStatus.textContent = err.message
+    }
+  })
+
+  els.importBackupBtn?.addEventListener('click', () => {
+    const passphrase = els.backupPassphraseInput?.value || ''
+    if (passphrase.length < 8) {
+      els.backupStatus.className = 'claim-status mono is-error'
+      els.backupStatus.textContent = 'Enter your backup passphrase (>= 8 chars) before choosing the backup file.'
+      els.backupPassphraseInput?.focus()
+      return
+    }
+    els.importBackupFile?.click()
+  })
+
+  els.importBackupFile?.addEventListener('change', async () => {
+    const file = els.importBackupFile.files?.[0]
+    els.importBackupFile.value = ''
+    if (!file) return
+    const passphrase = els.backupPassphraseInput?.value || ''
+    try {
+      const text = await file.text()
+      const imported = await importEncryptedIdentityBackup(text, passphrase)
+      await state.mesh.replaceIdentity(imported)
+      renderIdentity()
+      els.backupPassphraseInput.value = ''
+      els.backupStatus.className = 'claim-status mono is-ok'
+      els.backupStatus.textContent = `Restored ~${imported.nick}#${imported.fingerprint}.`
+      pushSystemNotice(
+        state.activeRoom,
+        `Restored encrypted identity ~${imported.nick}#${imported.fingerprint}${state.mesh.delegation ? ` (@${state.mesh.delegation.ghUser})` : ''}.`
+      )
+    } catch (err) {
+      els.backupStatus.className = 'claim-status mono is-error'
+      els.backupStatus.textContent = `Restore failed: ${err.message}`
+    }
   })
 
   // Claim Modal Handlers
@@ -2243,8 +3430,16 @@ function bindDomEvents () {
         els.claimModal.hidden = true
         closedModal = true
       }
+      if (els.inviteModal && !els.inviteModal.hidden) {
+        els.inviteModal.hidden = true
+        closedModal = true
+      }
       if (!els.iosInstallModal.hidden) {
         els.iosInstallModal.hidden = true
+        closedModal = true
+      }
+      if (!closedModal && state.replyTarget) {
+        clearReplyTarget()
         closedModal = true
       }
       if (!closedModal) {
@@ -2300,6 +3495,7 @@ async function init () {
   syncVisualViewport()
   setInspectorOpen(window.innerWidth > INSPECTOR_OVERLAY_MAX_WIDTH)
   initPwaAndNotifications()
+  loadSavedDmThreads()
 
   const identity = await loadOrCreateIdentity()
   const mesh = new PeerMesh(identity)
@@ -2308,6 +3504,7 @@ async function init () {
   bindDomEvents()
   bindMeshEvents(mesh)
   renderIdentity()
+  renderDmList()
   renderInspectorRelays()
 
   const initialRoom = normalizeRoomInput(window.location.hash) || '#lobby'
@@ -2315,6 +3512,7 @@ async function init () {
     mesh.refreshIceServers({ reason: 'boot' }).catch(() => {}),
     new Promise((resolve) => setTimeout(resolve, 1500))
   ])
+  renderPrivacyControls()
   mesh.connect()
   switchRoom(initialRoom)
 }

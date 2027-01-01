@@ -240,10 +240,94 @@ export function computeReconnectBackoffMs (attempt, randomVal = Math.random()) {
   return Math.min(MAX_RECONNECT_MS, Math.max(BASE_RECONNECT_MS, Math.round(exp * jitterFactor)))
 }
 
+const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|::1)$/i
+const BLOCKED_NON_LOOPBACK_HOST_RE = /^(?:0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|::|::ffff:.*|fe[89ab][0-9a-f]:.*|fc[0-9a-f]{2}:.*|fd[0-9a-f]{2}:.*|.*\.(?:localhost|local|internal|lan|home\.arpa))$/i
+
+function cleanRelayHostname (hostname) {
+  if (!hostname || typeof hostname !== 'string') return ''
+  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+}
+
+export function isLoopbackRelayHost (hostname) {
+  const cleaned = cleanRelayHostname(hostname)
+  if (!cleaned) return false
+  return LOOPBACK_HOST_RE.test(cleaned)
+}
+
+export function isBlockedCustomRelayHost (hostname, options = {}) {
+  const cleaned = cleanRelayHostname(hostname)
+  if (!cleaned) return true
+  if (LOOPBACK_HOST_RE.test(cleaned)) {
+    return options.allowLoopback === false
+  }
+  if (!cleaned.includes('.') && !cleaned.includes(':')) {
+    return true
+  }
+  return BLOCKED_NON_LOOPBACK_HOST_RE.test(cleaned)
+}
+
+export function isPrivateOrLoopbackRelayHost (hostname) {
+  return isBlockedCustomRelayHost(hostname, { allowLoopback: false })
+}
+
+export function validateCustomRelayUrl (rawUrl, locationLike) {
+  if (typeof rawUrl !== 'string') {
+    throw new Error('Relay URL must be a string')
+  }
+  const trimmed = rawUrl.trim()
+  if (!/^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(trimmed)) {
+    throw new Error('Relay URL must start with wss:// or ws://')
+  }
+
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid relay WebSocket URL')
+  }
+
+  if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') {
+    throw new Error('Relay URL must use wss:// or ws://')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Relay URL must not embed credentials')
+  }
+
+  const loc = locationLike !== undefined
+    ? locationLike
+    : (typeof window !== 'undefined' ? window.location : null)
+
+  const isHttpsOrigin = Boolean(
+    loc &&
+    (loc.protocol === 'https:' || (typeof loc.origin === 'string' && loc.origin.toLowerCase().startsWith('https://')))
+  )
+  const isPublicHttpsOrigin = isHttpsOrigin && !isDevEmbeddedRelayHost(loc?.hostname || '')
+  const isLoopback = isLoopbackRelayHost(parsed.hostname)
+
+  if (parsed.protocol !== 'wss:' && (!isLoopback || isHttpsOrigin)) {
+    throw new Error('Custom Nostr relays require encrypted wss:// (ws:// is only permitted for local loopback development)')
+  }
+
+  if (isBlockedCustomRelayHost(parsed.hostname, { allowLoopback: !isPublicHttpsOrigin })) {
+    throw new Error('Private LAN, link-local, internal, and non-public relay hosts are blocked')
+  }
+
+  return trimmed
+}
+
 function isLegacyEmbeddedStaticRelayUrl (url) {
   try {
     const parsed = new URL(url)
     return parsed.pathname === '/nostr' && !isDevEmbeddedRelayHost(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function isAllowedSavedCustomRelayUrl (url, locationLike) {
+  try {
+    validateCustomRelayUrl(url, locationLike)
+    return true
   } catch {
     return false
   }
@@ -268,7 +352,7 @@ function loadRelayPrefs (explicitPrimaryUrl, locationLike) {
         if (
           customEntry &&
           typeof customEntry.url === 'string' &&
-          /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(customEntry.url) &&
+          isAllowedSavedCustomRelayUrl(customEntry.url, locationLike) &&
           !isLegacyEmbeddedStaticRelayUrl(customEntry.url) &&
           !defaults.some((d) => d.url === customEntry.url)
         ) {
@@ -314,6 +398,7 @@ export class NostrSignalingPool extends EventTarget {
     this.destroyed = false
     this.started = false
     this.wsFactory = options.wsFactory || null
+    this.locationLike = options.location
     this.healthCheckTimeoutMs = options.healthCheckTimeoutMs ?? HEALTH_CHECK_TIMEOUT_MS
 
     const initialConfigs = options.relays || loadRelayPrefs(options.primaryUrl, options.location)
@@ -608,10 +693,7 @@ export class NostrSignalingPool extends EventTarget {
 
   addCustomRelay (rawUrl) {
     if (typeof rawUrl !== 'string') return null
-    const trimmed = rawUrl.trim()
-    if (!/^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(trimmed)) {
-      throw new Error('Relay URL must start with wss:// or ws://')
-    }
+    const trimmed = validateCustomRelayUrl(rawUrl, this.locationLike)
     if (this.relays.has(trimmed)) {
       this.setRelayEnabled(trimmed, true)
       return trimmed
