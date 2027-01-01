@@ -117,6 +117,7 @@ const state = {
   /** @type {Set<string>} */
   activeObjectUrls: new Set(),
   isStreamPinnedToBottom: true,
+  lastViewportHeight: 0,
   wireFilter: 'ALL',
   typingActive: false,
   typingIdleTimer: null,
@@ -1561,18 +1562,19 @@ function closeOverlayDrawers () {
 function syncVisualViewport () {
   const vv = window.visualViewport
   const height = vv ? Math.round(vv.height) : window.innerHeight
+  const offsetTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0
+  const heightChanged = height > 0 && height !== state.lastViewportHeight
   if (height > 0) {
+    state.lastViewportHeight = height
     document.documentElement.style.setProperty('--app-height', `${height}px`)
   }
-  if (vv && vv.offsetTop > 0 && window.scrollY !== 0) {
-    window.scrollTo(0, 0)
-  }
+  document.documentElement.style.setProperty('--app-offset-top', `${offsetTop}px`)
   if (!isSidebarDrawerViewport() && els.sidebar.classList.contains('is-open')) {
     els.sidebar.classList.remove('is-open')
     els.mobileMenuBtn?.setAttribute('aria-expanded', 'false')
   }
   syncDrawerBackdrop()
-  if (state.isStreamPinnedToBottom && els.messageStream) {
+  if (heightChanged && state.isStreamPinnedToBottom && els.messageStream) {
     els.messageStream.scrollTop = els.messageStream.scrollHeight
   }
 }

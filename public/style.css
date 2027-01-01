@@ -49,6 +49,7 @@ html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
   overflow: hidden;
   overscroll-behavior: none;
@@ -143,34 +144,36 @@ a:focus-visible {
   min-height: 28px;
 }
 
-/* Three-Column Swiss Grid Shell */
+/* Three-Column Flexbox PWA Shell */
 .app-shell {
-  display: grid;
-  grid-template-columns: 264px minmax(0, 1fr) 360px;
+  position: fixed;
+  top: var(--app-offset-top, 0px);
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
   height: 100vh;
   height: 100dvh;
   height: var(--app-height, 100dvh);
-  width: 100%;
+  min-height: 0;
   overflow: hidden;
   background: var(--bg-canvas);
 }
 
-.app-shell[data-inspector='closed'] {
-  grid-template-columns: 264px minmax(0, 1fr) 0px;
-}
-
 .app-shell[data-inspector='closed'] .inspector {
-  visibility: hidden;
-  pointer-events: none;
-  border-left-color: transparent;
-  overflow: hidden;
+  display: none;
 }
 
 /* Left Sidebar */
 .sidebar {
   display: flex;
   flex-direction: column;
+  flex: 0 0 264px;
+  width: 264px;
   min-width: 0;
+  min-height: 0;
   height: 100%;
   background: var(--bg-surface);
   border-right: 1px solid var(--border);
@@ -266,12 +269,13 @@ a:focus-visible {
 .sidebar-section {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   padding: 14px 16px 14px calc(16px + env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--border);
 }
 
 .peers-section {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   border-bottom: 0;
@@ -309,14 +313,29 @@ a:focus-visible {
   gap: 2px;
 }
 
+.channel-list > li,
+.peer-list > li {
+  flex-shrink: 0;
+}
+
 .channel-list {
-  max-height: 220px;
+  max-height: min(220px, 28vh);
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
 
 .peer-list {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
 
 .channel-item-btn {
@@ -476,8 +495,11 @@ a:focus-visible {
 .main-column {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0%;
   min-width: 0;
+  min-height: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-canvas);
 }
 
@@ -541,15 +563,23 @@ a:focus-visible {
 
 .stream-container {
   position: relative;
-  flex: 1;
-  min-height: 0;
   display: flex;
   flex-direction: column;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .message-stream {
-  flex: 1;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   padding: 16px 20px;
   display: flex;
   flex-direction: column;
@@ -580,8 +610,9 @@ a:focus-visible {
 
 /* Message Rows */
 .msg-row {
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  display: flex;
+  align-items: flex-start;
+  flex-shrink: 0;
   gap: 12px;
   padding: 6px 8px;
   border-bottom: 1px solid transparent;
@@ -592,6 +623,8 @@ a:focus-visible {
 }
 
 .msg-time {
+  flex: 0 0 64px;
+  width: 64px;
   font-size: 11px;
   color: var(--ink-muted);
   padding-top: 2px;
@@ -599,6 +632,7 @@ a:focus-visible {
 }
 
 .msg-content {
+  flex: 1 1 0%;
   min-width: 0;
 }
 
@@ -849,7 +883,10 @@ a:focus-visible {
 .inspector {
   display: flex;
   flex-direction: column;
+  flex: 0 0 360px;
+  width: 360px;
   min-width: 0;
+  min-height: 0;
   height: 100%;
   background: var(--bg-surface);
   border-left: 1px solid var(--border);
@@ -886,12 +923,13 @@ a:focus-visible {
 }
 
 .inspector-log-block {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   border-bottom: 0;
+  overflow: hidden;
 }
 
 .inspector-subhead {
@@ -907,8 +945,8 @@ a:focus-visible {
 }
 
 .counter-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-wrap: wrap;
   border-top: 1px solid var(--border);
   border-left: 1px solid var(--border);
 }
@@ -916,6 +954,8 @@ a:focus-visible {
 .counter-cell {
   display: flex;
   flex-direction: column;
+  flex: 1 1 50%;
+  min-width: 0;
   gap: 2px;
   padding: 8px 10px;
   border-right: 1px solid var(--border);
@@ -938,8 +978,13 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 185px;
+  max-height: min(185px, 22vh);
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
 
 .inspector-empty {
@@ -949,6 +994,7 @@ a:focus-visible {
 }
 
 .fp-card {
+  flex-shrink: 0;
   padding: 8px 10px;
   background: var(--bg-canvas);
   border: 1px solid var(--border);
@@ -1015,8 +1061,13 @@ a:focus-visible {
 }
 
 .wire-log {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1025,18 +1076,21 @@ a:focus-visible {
 }
 
 .wire-entry {
-  display: grid;
-  grid-template-columns: 56px 38px minmax(0, 1fr);
+  display: flex;
+  align-items: flex-start;
+  flex-shrink: 0;
   gap: 6px;
   padding: 4px 0;
   border-bottom: 1px solid var(--border);
 }
 
 .wire-ts {
+  flex: 0 0 56px;
   color: var(--ink-muted);
 }
 
 .wire-cat {
+  flex: 0 0 38px;
   font-weight: 700;
   color: var(--ink-secondary);
 }
@@ -1054,6 +1108,8 @@ a:focus-visible {
 }
 
 .wire-text {
+  flex: 1 1 0%;
+  min-width: 0;
   color: var(--ink-secondary);
   word-break: break-word;
 }
@@ -1277,11 +1333,17 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 150px;
+  max-height: min(150px, 20vh);
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
 
 .relay-item {
+  flex-shrink: 0;
   padding: 6px 8px;
   background: var(--bg-canvas);
   border: 1px solid var(--border);
@@ -1475,19 +1537,25 @@ a:focus-visible {
 
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
-  .app-shell,
-  .app-shell[data-inspector='closed'] {
-    grid-template-columns: 248px minmax(0, 1fr);
+  .sidebar {
+    flex: 0 0 248px;
+    width: 248px;
   }
 
-  .inspector {
+  .inspector,
+  .app-shell[data-inspector='closed'] .inspector {
+    display: flex;
     position: fixed;
-    top: 0;
+    top: var(--app-offset-top, 0px);
     right: 0;
     bottom: 0;
+    flex: none;
     width: min(360px, 92vw);
     height: var(--app-height, 100dvh);
     z-index: 45;
+  }
+
+  .inspector {
     transform: translateX(0);
     pointer-events: auto;
     visibility: visible;
@@ -1505,11 +1573,6 @@ a:focus-visible {
 }
 
 @media (max-width: 960px) {
-  .app-shell,
-  .app-shell[data-inspector='closed'] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .mobile-only {
     display: inline-flex;
     align-items: center;
@@ -1517,9 +1580,10 @@ a:focus-visible {
 
   .sidebar {
     position: fixed;
-    top: 0;
+    top: var(--app-offset-top, 0px);
     left: 0;
     bottom: 0;
+    flex: none;
     width: min(288px, 86vw);
     height: var(--app-height, 100dvh);
     z-index: 45;
@@ -1561,8 +1625,12 @@ a:focus-visible {
   }
 
   .msg-row {
-    grid-template-columns: 54px minmax(0, 1fr);
     gap: 8px;
+  }
+
+  .msg-time {
+    flex: 0 0 54px;
+    width: 54px;
   }
 }
 
