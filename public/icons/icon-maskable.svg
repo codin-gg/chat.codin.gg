@@ -1,20 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" fill="#0a0a0a" />
+  <defs>
+    <linearGradient id="tile-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#eaf1f7" />
+    </linearGradient>
+    <clipPath id="hood-clip">
+      <path d="M 256 7.5 C 182 7.5 104 126 87.5 218 C 102 182 175 161.5 256 161.5 C 337 161.5 410 182 424.5 218 C 408 126 330 7.5 256 7.5 Z" />
+    </clipPath>
+    <clipPath id="face-clip">
+      <circle cx="256" cy="188.6" r="102.9" />
+    </clipPath>
+    <clipPath id="screen-clip">
+      <path d="M 111.5 313.5 H 400.5 A 14 14 0 0 1 414.5 327.5 V 479 H 97.5 V 327.5 A 14 14 0 0 1 111.5 313.5 Z" />
+    </clipPath>
+    <clipPath id="base-clip">
+      <path d="M 88.75 479 H 423.25 A 12.75 12.75 0 0 1 436 491.75 V 504.5 H 76 V 491.75 A 12.75 12.75 0 0 1 88.75 479 Z" />
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" fill="url(#tile-bg)" />
   <g transform="translate(61.44 61.44) scale(0.76)">
-    <defs>
-      <clipPath id="hood-clip">
-        <path d="M 256 7.5 C 182 7.5 104 126 87.5 218 C 102 182 175 161.5 256 161.5 C 337 161.5 410 182 424.5 218 C 408 126 330 7.5 256 7.5 Z" />
-      </clipPath>
-      <clipPath id="face-clip">
-        <circle cx="256" cy="188.6" r="102.9" />
-      </clipPath>
-      <clipPath id="screen-clip">
-        <path d="M 111.5 313.5 H 400.5 A 14 14 0 0 1 414.5 327.5 V 479 H 97.5 V 327.5 A 14 14 0 0 1 111.5 313.5 Z" />
-      </clipPath>
-      <clipPath id="base-clip">
-        <path d="M 88.75 479 H 423.25 A 12.75 12.75 0 0 1 436 491.75 V 504.5 H 76 V 491.75 A 12.75 12.75 0 0 1 88.75 479 Z" />
-      </clipPath>
-    </defs>
     <g id="shoulders">
       <path d="M 97.5 342.5 C 58 378 35 432 28.5 496.5 A 8 8 0 0 0 36.5 504.5 H 105 V 342.5 Z" fill="#1e608b" />
       <path d="M 414.5 342.5 C 454 378 477 432 483.5 496.5 A 8 8 0 0 1 475.5 504.5 H 407 V 342.5 Z" fill="#135370" />

@@ -1,11 +1,14 @@
 # chat.codin.gg
 
+[![chat.codin.gg](https://status.codin.gg/badge/chat.codin.gg.svg)](https://status.codin.gg/#chat.codin.gg) [![nostr.codin.gg](https://status.codin.gg/badge/nostr.codin.gg.svg)](https://status.codin.gg/#nostr.codin.gg) [![ice.codin.gg](https://status.codin.gg/badge/ice.codin.gg.svg)](https://status.codin.gg/#ice.codin.gg)
+
 Zero-runtime-dependency peer-to-peer WebRTC DataChannel chat mesh, NIP-01/NIP-11 Nostr signaling relay, OpenSSH `SSHSIG` GitHub identity verifier, and headless Node.js mesh daemon (`@gg-done`) powered by [`@dgram/rtc`](#eating-our-own-dog-food-dgram).
 
 - **Web Client (PWA)**: [`https://chat.codin.gg`](https://chat.codin.gg) — static zero-build ES module web app (`public/`) deployed on GitHub Pages.
 - **Nostr Signaling Relay**: `wss://nostr.codin.gg` — NIP-01 / NIP-11 / NIP-16 / NIP-33 WebSocket relay (`lib/nostr.js`, `cloudflare/nostr/`).
 - **WebRTC STUN/TURN Broker**: `https://ice.codin.gg/v1/ice` — `*.codin.gg`-scoped Cloudflare Realtime TURN credential worker (`cloudflare/ice/`) for symmetric NAT and Wi-Fi ↔ 5G handoffs.
 - **Headless Mesh Peer & Bot**: `@gg-done` (`lib/peer-node.js`, `bin/gg-done.js`) — pure Node.js WebRTC DataChannel peer speaking real UDP / ICE / DTLS 1.2 / SCTP directly to browsers via `@dgram/rtc`.
+- **Service Status**: [`https://status.codin.gg`](https://status.codin.gg) — 15-minute multi-protocol probes and Atom incident feeds.
 
 ---
 
@@ -47,41 +50,6 @@ Browser Peer A (WebRTC)                  wss://nostr.codin.gg                 @g
 - **Perfect Negotiation (`public/js/mesh.js`, `lib/peer-node.js`)**: Deterministic lexicographic `polite = localPeerId < remotePeerId` glare resolution with automatic ICE restart and STUN → TURN `RTCPeerConnection` upgrade on Wi-Fi ↔ 5G network transitions.
 - **Gossip Ring Buffer & Partition Bridging**: Peers exchange `sync:have` / `sync:want` / `sync:backfill` digests on channel open to backfill missed signed room envelopes, while `@gg-done` maintains a bounded 250-message verified ring buffer per room (with optional JSONL disk snapshots).
 - **OpenSSH `SSHSIG` v1 Verification (`public/js/sshsig.js`)**: Parses `ssh-ed25519`, `ssh-rsa` (`rsa-sha2-512` / `rsa-sha2-256`), and `ecdsa-sha2-nistp256` signatures entirely through WebCrypto without external libraries.
-
----
-
-## Repository Layout
-
-```text
-.
-├── public/                     # Zero-build static PWA (GitHub Pages)
-│   ├── index.html              # Responsive flex shell + Wire Inspector + Identity/Relay modals
-│   ├── style.css               # Desktop & mobile safe-area / visualViewport UI
-│   ├── sw.js                   # Network-first JS/CSS + offline app-shell Service Worker
-│   └── js/
-│       ├── app.js              # UI state, slash commands, Wire Inspector, virtual keyboard sync
-│       ├── mesh.js             # PeerMesh: WebRTC Perfect Negotiation, DTLS proofs, gossip & files
-│       ├── signaling-nostr.js  # Multi-relay NIP-01 pool + HKDF/AES-256-GCM kind:24242 crypto
-│       ├── schnorr.js          # Pure-JS secp256k1 + BIP-340 Schnorr (NIP-01)
-│       ├── sshsig.js           # OpenSSH SSHSIG v1 parser + GitHub SSH key delegation verifier
-│       ├── history.js          # IndexedDB signed room history cache
-│       ├── worker.js           # Web Worker for BIP-340 Schnorr & SHA-256 file hashing
-│       └── worker-client.js    # Promise RPC bridge to worker.js
-├── lib/
-│   ├── nostr.js                # Runtime-agnostic NIP-01/11/16/33 relay engine (Node + CF Workers)
-│   ├── peer-node.js            # Headless WebRTC PeerNode powered by @dgram/rtc
-│   └── ws.js                   # Zero-dep RFC 6455 WebSocket server & client framing
-├── bin/
-│   └── gg-done.js              # Deterministic @gg-done mesh daemon + auto ~/.ssh/id_gg_done signer
-├── server.js                   # Local dev static HTTP server + embedded /nostr relay
-├── cloudflare/
-│   ├── nostr/                  # Cloudflare Worker + SQLite Hibernatable Durable Object (nostr.codin.gg)
-│   └── ice/                    # Cloudflare Worker minting *.codin.gg Realtime TURN creds (ice.codin.gg)
-└── test/
-    ├── nostr.test.js           # BIP-340, NIP-01 relay, CF Durable Object, TURN worker & 5G handoff tests
-    ├── gg-done.test.js         # Headless PeerNode, SSHSIG auto-sign & real @dgram/rtc UDP/DTLS/SCTP tests
-    └── signaling.test.js       # RFC 6455 framing, SSHSIG key types, DTLS MITM & static server tests
-```
 
 ---
 

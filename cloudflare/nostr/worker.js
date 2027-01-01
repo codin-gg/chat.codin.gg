@@ -14,8 +14,9 @@ const textDecoder = new TextDecoder()
 
 export const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Accept, Content-Type'
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Accept, Content-Type',
+  Link: '<https://status.codin.gg>; rel="status"'
 }
 
 export class WorkerTokenBucket {
@@ -378,8 +379,8 @@ export default {
       const url = new URL(request.url)
       const accept = request.headers.get('accept') || ''
 
-      if (request.method === 'GET' && url.pathname === '/api/health') {
-        return new Response('ok', {
+      if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/api/health') {
+        return new Response(request.method === 'HEAD' ? null : 'ok', {
           status: 200,
           headers: {
             'Content-Type': 'text/plain; charset=utf-8',
@@ -389,10 +390,13 @@ export default {
       }
 
       if (
-        request.method === 'GET' &&
+        (request.method === 'GET' || request.method === 'HEAD') &&
         (accept.includes('application/nostr+json') || url.pathname === '/api/nip11')
       ) {
-        return new Response(JSON.stringify(buildStatelessNip11Document(env)), {
+        const body = request.method === 'HEAD'
+          ? null
+          : JSON.stringify(buildStatelessNip11Document(env))
+        return new Response(body, {
           status: 200,
           headers: {
             'Content-Type': 'application/nostr+json; charset=utf-8',

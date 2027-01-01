@@ -16,7 +16,9 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png" />
-    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2" />
+    <link rel="status" href="https://status.codin.gg" />
+    <link rel="alternate" type="application/atom+xml" title="Status Feed" href="https://status.codin.gg/feed/chat.codin.gg.xml" />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
@@ -49,7 +51,7 @@
             </div>
             <div class="identity-actions">
               <button id="claim-open-btn" type="button" class="btn-ghost btn-sm">Claim @gh</button>
-              <button id="identity-edit-btn" type="button" class="btn-ghost btn-sm">Key</button>
+              <button id="identity-edit-btn" type="button" class="btn-ghost btn-sm" title="Change username or inspect identity key">User</button>
             </div>
           </div>
         </section>
@@ -247,7 +249,7 @@
     <div id="identity-modal" class="modal-backdrop" hidden>
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="identity-modal-title">
         <header class="modal-header">
-          <h2 id="identity-modal-title" class="modal-title">Ephemeral Identity</h2>
+          <h2 id="identity-modal-title" class="modal-title">User &amp; Identity</h2>
           <button id="identity-modal-close" type="button" class="btn-ghost btn-sm">Close</button>
         </header>
         <div class="modal-body">

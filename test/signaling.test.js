@@ -271,6 +271,7 @@ describe('chat.codin.gg HTTP static, NIP-11, PWA assets, and security headers', 
       assert.match(index.body, /manifest\.webmanifest/)
       assert.match(index.body, /favicon-32x32\.png/)
       assert.match(index.body, /class="brand-icon"/)
+      assert.match(index.body, /rel="status"\s+href="https:\/\/status\.codin\.gg"/)
 
       const manifest = await httpGet(port, '/manifest.webmanifest')
       assert.equal(manifest.statusCode, 200)
@@ -282,7 +283,7 @@ describe('chat.codin.gg HTTP static, NIP-11, PWA assets, and security headers', 
       const sw = await httpGet(port, '/sw.js')
       assert.equal(sw.statusCode, 200)
       assert.equal(sw.headers['service-worker-allowed'], '/')
-      assert.match(sw.body, /chat-codin-gg-v9/)
+      assert.match(sw.body, /chat-codin-gg-v1\d/)
       assert.match(sw.body, /favicon-32x32\.png/)
       assert.doesNotMatch(sw.body, /icons\/icon\.svg/)
 

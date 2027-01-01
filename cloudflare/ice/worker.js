@@ -159,9 +159,10 @@ function buildCorsHeaders (originHeader, env = {}) {
 
   return {
     'Access-Control-Allow-Origin': allowOrigin,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Accept, Authorization, Content-Type',
     'Access-Control-Max-Age': '86400',
+    Link: '<https://status.codin.gg>; rel="status"',
     Vary: 'Origin'
   }
 }
@@ -316,14 +317,24 @@ export default {
 
     const url = new URL(request.url)
 
-    if (request.method === 'GET' && (url.pathname === '/api/health' || url.pathname === '/health')) {
+    const isHealthRoute = (
+      url.pathname === '/api/health' ||
+      url.pathname === '/api/health.json' ||
+      url.pathname === '/health'
+    )
+
+    if ((request.method === 'GET' || request.method === 'HEAD') && isHealthRoute) {
       const accept = (request.headers.get('accept') || '').toLowerCase()
-      if (accept.includes('application/json')) {
-        return new Response(JSON.stringify({
-          status: 'ok',
-          service: 'ice.codin.gg',
-          turnConfigured: hasTurnSecrets(env)
-        }), {
+      const wantsJson = url.pathname === '/api/health.json' || accept.includes('application/json')
+      if (wantsJson) {
+        const body = request.method === 'HEAD'
+          ? null
+          : JSON.stringify({
+            status: 'ok',
+            service: 'ice.codin.gg',
+            turnConfigured: hasTurnSecrets(env)
+          })
+        return new Response(body, {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -332,7 +343,7 @@ export default {
           }
         })
       }
-      return new Response('ok', {
+      return new Response(request.method === 'HEAD' ? null : 'ok', {
         status: 200,
         headers: {
           'Content-Type': 'text/plain; charset=utf-8',
